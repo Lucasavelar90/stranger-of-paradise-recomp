@@ -2,7 +2,7 @@
 
 An experimental, community-oriented static recompilation of **Stranger of Paradise: Final Fantasy Origin** (PS4) for ARM64 Android.
 
-> **Research prototype — not a release.** The game has reached interactive combat on a Galaxy S25 Ultra, and the Tiamat arena exposure defect has been corrected in internal testing. A separate HDR lighting discrepancy remains in the field, and the project is not ready for normal play. This repository currently contains documentation only.
+> **Research prototype — not a release.** The game has reached interactive combat on a Galaxy S25 Ultra, and the Tiamat arena exposure defect has been corrected in internal testing. A separate HDR lighting discrepancy remains in the field, and the project is not ready for normal play. This repository currently contains documentation and development screenshots only.
 
 ## Why this project?
 
@@ -18,7 +18,7 @@ The goal is to investigate native ARM64 execution of the PS4 version, rather tha
 | Rendering | Tiamat exposure corrected in the 25 December internal build; separate field HDR lighting discrepancy remains |
 | GPU | Adreno 830; Turnip drivers tested |
 | Thread memory | Stack reuse passed a 180-second diagnostic run |
-| Performance | Earlier interactive captures around 7–9 FPS; no new FPS benchmark in the latest report |
+| Performance | 25 December screenshots show 8.5 FPS in Tiamat and 21.6 FPS in the field; scene-specific readings, not standardized benchmarks |
 | Public build | None; no APK, game files, or generated game code in this repository |
 
 ## Development update — 25 December 2026
@@ -28,6 +28,18 @@ The internal Android build now renders the Tiamat arena with dynamic exposure af
 The field still exhibits a separate HDR-lighting discrepancy despite matching exposure values on two entry paths. Graphics correctness across the game, performance, and broader device/campaign validation remain open.
 
 See [the technical update](STATUS.md#25-december--runtime-exposure-diagnosis-and-tiamat-fix) for measurements and remaining work.
+
+### On-device screenshots (25 December)
+
+![Tiamat combat after the exposure correction, with touch controls and an 8.5 FPS reading](2026-12-25-tiamat.png)
+
+*Tiamat arena: visible characters, HUD, geometry and lighting. On-screen reading: 8.5 FPS.*
+
+![Outdoor field with touch controls and a 21.6 FPS reading; HDR discrepancy remains](2026-12-25-field.png)
+
+*Field: visible outdoor scene with unresolved HDR lighting. On-screen reading: 21.6 FPS.*
+
+Both are experimental development captures, not standardized benchmarks or evidence of full campaign compatibility.
 
 ## How it works
 

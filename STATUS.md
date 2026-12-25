@@ -62,7 +62,11 @@ The two exposure compute shaders were adjusted to reconstruct the histogram rang
 
 The Tiamat arena remained visible during tornado effects and the final attack in the reported test. Temporary instrumentation was removed before the final internal build. The existing `97abdddb` modification and driver were retained, and cached shader files on disk were not changed.
 
-**Remaining graphics blocker:** the field still receives different HDR lighting before tone mapping depending on how it is entered, even though the exposure is identical across the two entry paths. The origin of that difference is unresolved. The Tiamat result is a scoped exposure milestone, not proof that all shader artifacts or campaign scenes are fixed. No new performance measurement was supplied in this report, and the build has not been publicly released.
+**Remaining graphics blocker:** the field still receives different HDR lighting before tone mapping depending on how it is entered, even though the exposure is identical across the two entry paths. The origin of that difference is unresolved. The Tiamat result is a scoped exposure milestone, not proof that all shader artifacts or campaign scenes are fixed. No standardized performance benchmark was supplied in this report, and the build has not been publicly released.
+
+### Additional screenshot evidence (25 December)
+
+The maintainer provided two unmodified gameplay screenshots from the Android prototype. The debug overlay reports **8.5 FPS** in [the Tiamat arena](2026-12-25-tiamat.png) and **21.6 FPS** in [the outdoor field](2026-12-25-field.png). Both show on-screen controls and visible game geometry. The field is substantially darker in the foreground than the sky; the HDR discrepancy remains under investigation. These are individual on-screen readings, not controlled averages, comparisons under matched conditions, or a performance guarantee.
 
 ## 5. Evidence and limits
 
@@ -71,8 +75,8 @@ The Tiamat arena remained visible during tornado effects and the final attack in
 - Thread stack failure: not reproduced in the specific 180-second test after the fix.
 - Lighting: Tiamat exposure corrected in the reported 25 December internal test; field HDR discrepancy and broader rendering validation remain open.
 - v1.32: not tested locally; no claim of support.
-- FPS: early diagnostic evidence only; no promise of 30 or 60 FPS.
+- FPS: scene-specific diagnostic readings (8.5 in Tiamat and 21.6 in the field on 25 December); no standardized benchmark or promise of 30 or 60 FPS.
 - APK/install instructions: not published.
 - Full game, saves across the campaign, long sessions and diverse devices: pending.
 
-The repository is initially documentation-only. Build reproducibility, source provenance, individual upstream licenses and safe release packaging are required before publishing implementation files or a runnable build.
+The repository is limited to documentation and illustrative development captures. Build reproducibility, source provenance, individual upstream licenses and safe release packaging are required before publishing implementation files or a runnable build.
