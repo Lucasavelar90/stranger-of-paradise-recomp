@@ -1,6 +1,6 @@
 # Technical status
 
-Last updated: 21 December 2026. This summary is based on the project's internal experiments of 19–21 December and the maintainer's hands-on gameplay test. Figures below are development observations, not independent benchmarks.
+Last updated: 25 December 2026. This summary is based on internal development experiments and the maintainer's hands-on gameplay tests, including the 25 December developer report. Figures below are development observations, not independent benchmarks.
 
 ## 1. Architecture and original feasibility study (19 December)
 
@@ -32,18 +32,44 @@ The first recognizable combat scene rendered against Tiamat: HUD, characters, ar
 
 The maintainer later verified interactive gameplay on the S25 Ultra; captured rates were around 7.4–8.9 FPS. These were diagnostic builds without normal optimizations, with synchronous Vulkan submission and GMEM disabled. Full campaign completion, stable frame pacing and visual correctness have not been established.
 
-### Latest investigation (21 December)
+### Earlier investigation (21 December)
 
-Tracing is focusing on how IBL (image-based lighting) and SH (spherical harmonics) textures are created, detiled, copied and represented by the texture cache. One trace identified a 210-layer image and another image whose layer count grew to six. The hypothesis is a resource-layout or image-copy discrepancy affecting lighting. The team is comparing shader variants for invalid floating-point values (NaN/Inf). Root cause and a durable fix are not yet confirmed.
+Tracing is focusing on how IBL (image-based lighting) and SH (spherical harmonics) textures are created, detiled, copied and represented by the texture cache. One trace identified a 210-layer image and another image whose layer count grew to six. The hypothesis is a resource-layout or image-copy discrepancy affecting lighting. The team is comparing shader variants for invalid floating-point values (NaN/Inf). At that point, the root cause and a durable fix had not been confirmed.
 
 A related shadPS4 [compatibility report #2098](https://github.com/shadps4-compatibility/shadps4-game-compatibility/issues/2098) for v1.32 describes image overlap/copy warnings. It is an independent reference, not proof that the v1.00 Android defect has the same cause.
+
+### 25 December — runtime exposure diagnosis and Tiamat fix
+
+The latest internal report describes tests on the same Galaxy S25 Ultra, using the `out-native-ae` baseline. A temporary in-memory instrumentation of the tone-mapping fragment shader (`55bec1a6`) encoded six 32-bit values into a small on-screen binary grid. The grid was decoded from lossless captures of Tiamat and the field, with the calibration word `0xA5A55A5A` matching in both scenes. No separate diagnostic buffer, new Vulkan binding, or persistent shader-cache change was needed.
+
+| Runtime value | Tiamat (pre-fix) | Field, direct transition (pre-fix) |
+| --- | ---: | ---: |
+| Calibration word | `0xA5A55A5A` | `0xA5A55A5A` |
+| Exposure selector | -1 | -1 |
+| Exposure texture E | 0.000053134263 | 0.00240458222 |
+| Reciprocal 1/E | 18820.248 | 415.87265 |
+| Effective tone-mapping multiplier | 0.000053134263 | 0.00240458222 |
+| Gamma exponent | 1 | 1 |
+
+These measurements confirmed that tone mapping was using the exposure produced by the exposure texture, not a constant fallback. The developer report identified a mismatch: the histogram operated over luminances of 4096–65536, while the game supplied bounds of 32–1024. The resulting minimum-clamped exposure made Tiamat excessively dark.
+
+The two exposure compute shaders were adjusted to reconstruct the histogram range when this mismatch occurs while retaining temporal adaptation. Reported results on the installed internal test build:
+
+| Scene | Before | After |
+| --- | ---: | ---: |
+| Tiamat | 0.0000531 | ~0.0025 (dynamic) |
+| Field | 0.0024046 | 0.0024046 |
+
+The Tiamat arena remained visible during tornado effects and the final attack in the reported test. Temporary instrumentation was removed before the final internal build. The existing `97abdddb` modification and driver were retained, and cached shader files on disk were not changed.
+
+**Remaining graphics blocker:** the field still receives different HDR lighting before tone mapping depending on how it is entered, even though the exposure is identical across the two entry paths. The origin of that difference is unresolved. The Tiamat result is a scoped exposure milestone, not proof that all shader artifacts or campaign scenes are fixed. No new performance measurement was supplied in this report, and the build has not been publicly released.
 
 ## 5. Evidence and limits
 
 - CPU AOT execution: observed on physical device.
 - Interactive 3D combat: observed by maintainer.
 - Thread stack failure: not reproduced in the specific 180-second test after the fix.
-- Lighting: still under investigation.
+- Lighting: Tiamat exposure corrected in the reported 25 December internal test; field HDR discrepancy and broader rendering validation remain open.
 - v1.32: not tested locally; no claim of support.
 - FPS: early diagnostic evidence only; no promise of 30 or 60 FPS.
 - APK/install instructions: not published.

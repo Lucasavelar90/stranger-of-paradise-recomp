@@ -2,7 +2,7 @@
 
 An experimental, community-oriented static recompilation of **Stranger of Paradise: Final Fantasy Origin** (PS4) for ARM64 Android.
 
-> **Research prototype — not a release.** The game has reached interactive combat on a Galaxy S25 Ultra, but rendering is still incorrect and the project is not ready for normal play. This repository currently contains documentation only.
+> **Research prototype — not a release.** The game has reached interactive combat on a Galaxy S25 Ultra, and the Tiamat arena exposure defect has been corrected in internal testing. A separate HDR lighting discrepancy remains in the field, and the project is not ready for normal play. This repository currently contains documentation only.
 
 ## Why this project?
 
@@ -15,11 +15,19 @@ The goal is to investigate native ARM64 execution of the PS4 version, rather tha
 | Game target | PS4 CUSA29578, v1.00 tested; v1.32 not tested |
 | AOT CPU translation | Full diagnostic build; 69,699 discovered functions |
 | Android runtime | Loads the AOT image; game code and interactive combat observed |
-| Rendering | 3D geometry, characters, HUD and effects visible; illumination/exposure defects remain |
+| Rendering | Tiamat exposure corrected in the 25 December internal build; separate field HDR lighting discrepancy remains |
 | GPU | Adreno 830; Turnip drivers tested |
 | Thread memory | Stack reuse passed a 180-second diagnostic run |
-| Performance | Early interactive captures around 7–9 FPS; not a benchmark or performance target |
+| Performance | Earlier interactive captures around 7–9 FPS; no new FPS benchmark in the latest report |
 | Public build | None; no APK, game files, or generated game code in this repository |
+
+## Development update — 25 December 2026
+
+The internal Android build now renders the Tiamat arena with dynamic exposure after a correction to the luminance histogram range. The team measured the actual tone-mapping multiplier on the S25 Ultra and corrected the compute shaders rather than forcing a constant exposure. The arena remained visible through tornado effects and the final attack in the reported test.
+
+The field still exhibits a separate HDR-lighting discrepancy despite matching exposure values on two entry paths. Graphics correctness across the game, performance, and broader device/campaign validation remain open.
+
+See [the technical update](STATUS.md#25-december--runtime-exposure-diagnosis-and-tiamat-fix) for measurements and remaining work.
 
 ## How it works
 
@@ -46,4 +54,4 @@ Please do not request or submit game downloads, update packages, decrypted execu
 
 This project builds on the [Bloodborne Android Rebuild Tool](https://github.com/ducvd89/Bloodborne-android-rebuild-tool), [Bloodborne-Android](https://github.com/ducvd89/Bloodborne-Android), [shadPS4](https://github.com/shadps4-emu/shadPS4), and related work. See [upstream acknowledgments and licensing notes](UPSTREAM.md). All game names and trademarks belong to their respective owners. This is an unofficial fan research effort, not affiliated with Square Enix, Team Ninja, Sony, or the upstream projects.
 
-**Status as of 21 December 2026.**
+**Status as of 25 December 2026.**

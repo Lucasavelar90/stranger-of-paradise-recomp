@@ -8,9 +8,13 @@ This is an experimental research project. Milestones are evidence-based, not rel
 - [x] Native guest CPU and Vulkan runtime initialization on the S25 Ultra.
 - [x] First interactive 3D combat, HUD and control input.
 - [x] Thread stack reuse validated in a 180-second diagnostic run.
+- [x] Measured actual exposure and tone-mapping values with an on-device calibrated diagnostic.
+- [x] Corrected Tiamat's minimum-clamped exposure by repairing the histogram range mismatch; retained dynamic adaptation (25 December internal test).
 
 ## P0 — graphics correctness
-- [ ] Reproduce the dark / black / overexposed lighting failure reliably.
+- [x] Reproduce and diagnose the Tiamat exposure failure.
+- [ ] Trace the independent HDR-lighting discrepancy in the field when entering via direct transition versus checkpoint.
+- [ ] Retest the Tiamat exposure correction across scenes, entry paths, and longer sessions.
 - [ ] Compare IBL / SH image descriptors and subresource layouts.
 - [ ] Verify overlapping images, detiling, copies, synchronization and content preservation.
 - [ ] Identify invalid shader values and confirm the source; avoid permanent exposure-clamp shortcuts unless properly scoped.
