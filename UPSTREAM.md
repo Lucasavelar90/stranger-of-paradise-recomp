@@ -15,10 +15,16 @@ Additional graphics references used during the study:
 - [faux123 Turnip driver 1.3.1](https://github.com/faux123/turnip-faux123-driver/releases/tag/v1.3.1)
 - [whitebelyash Stable Turnip v2](https://github.com/whitebelyash/AdrenoToolsDrivers/releases/tag/stu_v2)
 
-## License approach
+## Components and notices
 
-This repository starts with project documentation, not source code or a release. The compiler/runtime forks include GPL-family upstream software; respect the exact applicable license and notices of every component. Before importing source, verify the original license at the pinned revision, preserve its copyright and source obligations, and choose a compatible license for each original contribution. Review third-party libraries and drivers separately.
+The [compiler patch](patches/compiler.patch) and [runtime patch](patches/runtime.patch) are experimental modifications for this project, independent of the original releases. [Build instructions](BUILD.md) pin the base revisions. Keep the original authorship, license texts and notices with each component.
 
-No blanket license is granted for material the project does not own. Do not redistribute the proprietary executable, game assets, update packages or generated game-derived code. A game-derived build must be constructed locally from a lawful copy. Do not confuse open-source tooling with permission to distribute the game.
+- Compiler by ducvd89 and contributors — [GPL v3 or later](licenses/compiler/LICENSE), [additional terms](licenses/compiler/ADDITIONAL_TERMS.md), [third-party notices](licenses/compiler/NOTICES) and [helper notice](licenses/compiler/helpers/NOTICE).
+- Runtime by ducvd89 and contributors — [upstream license](licenses/runtime/LICENSE). Review per-file notices in the pinned source.
+- [FEX](https://github.com/FEX-Emu/FEX) — [MIT notice](licenses/FEX-MIT.txt) for the vector string helper work.
+- [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) — [MIT notice](licenses/LibAtrac9-MIT.txt). A locally built library is used by the runtime probe.
+- shadPS4 provides graphics integration and the aerolib symbol list used as a local input. Retain the upstream terms for those components.
 
-All game trademarks and copyrighted content belong to their respective owners. This project is unofficial, and acknowledgment does not imply endorsement or affiliation.
+No project-wide license is assigned here. Existing component licenses continue to apply. Do not redistribute proprietary game executables, assets, update packages or generated game-derived code. Keep these inputs local to a lawful copy.
+
+All game trademarks and copyrighted content belong to their respective owners. This project is unofficial and acknowledgment does not imply endorsement or affiliation.

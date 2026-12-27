@@ -1,0 +1,370 @@
+diff --git a/bbrecomp.cmake b/bbrecomp.cmake
+index 988540c..527efee 100644
+--- a/bbrecomp.cmake
++++ b/bbrecomp.cmake
+@@ -119,7 +119,17 @@ if(BB_RECOMP_LLVM)
+     if(NOT BB_RECOMP_NO_X86)
+       list(APPEND BB_LLD_COMPONENTS x86asmparser x86codegen)
+     endif()
+-    llvm_map_components_to_libnames(BB_LLD_DEPS ${BB_LLD_COMPONENTS})
++    if(TARGET LLVM)
++      find_package(zstd CONFIG QUIET)
++      set(BB_LLD_DEPS LLVM)
++      if(TARGET zstd::libzstd_shared)
++        list(APPEND BB_LLD_DEPS zstd::libzstd_shared)
++      elseif(TARGET zstd::libzstd_static)
++        list(APPEND BB_LLD_DEPS zstd::libzstd_static)
++      endif()
++    else()
++      llvm_map_components_to_libnames(BB_LLD_DEPS ${BB_LLD_COMPONENTS})
++    endif()
+     target_compile_definitions(bb-recomp PRIVATE BBR_BUNDLED=1)
+     if(BB_RECOMP_NO_X86)
+       # the phone build: no x86-64 code generator (it is only for --target x86_64, the PC-side oracle); the AArch64 target is all that is linked
+@@ -140,7 +150,7 @@ if(BB_RECOMP_LLVM)
+     # The Android NDK build (arm64/build.sh android) is not static: a PIE against the phone's own bionic (libc.so, libm.so, libdl.so; libc++ is linked in
+     # by ANDROID_STL=c++_static), so the app's seccomp filter only ever sees syscalls bionic makes.
+     # (macOS has no static executables: libSystem and libc++ are always the system's)
+-    if(NOT ANDROID AND NOT APPLE AND (WIN32 OR NOT BB_RECOMP_SDL_PREFIX))
++    if(NOT ANDROID AND NOT APPLE AND NOT TARGET LLVM AND (WIN32 OR NOT BB_RECOMP_SDL_PREFIX))
+       target_link_options(bb-recomp PRIVATE -static)
+     endif()
+     # Static AArch64 glibc: its objects reach their GOT slots with R_AARCH64_LD64_GOTPAGE_LO15 (15 bits: the first 32 KB of the GOT), and LLD does not
+@@ -227,7 +237,12 @@ if(WIN32)
+       target_compile_options(${t} PRIVATE -include "${BB_RECOMP_DIR}/windows/posix_shim.h")
+     endif()
+   endforeach()
+-  target_link_options(bb-recomp PRIVATE -static)
++  # LLVM can recurse deeply on large guest functions. Windows worker threads inherit the PE stack reserve.
++  if(TARGET LLVM)
++    target_link_options(bb-recomp PRIVATE -Wl,--stack,67108864)
++  else()
++    target_link_options(bb-recomp PRIVATE -static -Wl,--stack,67108864)
++  endif()
+   # UTF-8 as the code page (windows/utf8.manifest): the game and output folders may have accents in their names
+   execute_process(COMMAND "${CMAKE_RC_COMPILER}" utf8.rc -O coff -o "${CMAKE_BINARY_DIR}/utf8.o" WORKING_DIRECTORY "${BB_RECOMP_DIR}/windows")
+   target_link_libraries(bb-recomp PRIVATE "${CMAKE_BINARY_DIR}/utf8.o")
+diff --git a/helpers/bbr_x87.h b/helpers/bbr_x87.h
+index 2067a9a..7f3822c 100644
+--- a/helpers/bbr_x87.h
++++ b/helpers/bbr_x87.h
+@@ -43,12 +43,16 @@ double bbr_x87_f64_atan(double y, double x);    // atan2
+ double bbr_x87_f64_tan(double a);
+ double bbr_x87_f64_sin(double a);
+ double bbr_x87_f64_cos(double a);
++// IR VPCMPESTRX / VPCMPISTRX (SSE4.2 string compare, returning result | (flags << 28))
++uint64_t bbr_vpcmpestrx(uint64_t lhs_lo, uint64_t lhs_hi, uint64_t rhs_lo, uint64_t rhs_hi, uint64_t rax, uint64_t rdx, uint64_t control);
++uint64_t bbr_vpcmpistrx(uint64_t lhs_lo, uint64_t lhs_hi, uint64_t rhs_lo, uint64_t rhs_hi, uint64_t control);
+ 
+ // The names, for the loaders that must resolve them by name (the in-process JIT of the test tools).
+ #define BBR_X87_HELPERS(X) \
+   X(bbr_x87_f80_to_f64) X(bbr_x87_f80_to_f32) X(bbr_x87_f64_to_f80) X(bbr_x87_f32_to_f80) X(bbr_x87_f80_to_int) X(bbr_x87_int_to_f80) \
+   X(bbr_x87_bcd_load) X(bbr_x87_bcd_store) X(bbr_x87_f64_fprem) X(bbr_x87_f64_fprem1) X(bbr_x87_f64_scale) X(bbr_x87_f64_f2xm1) \
+-  X(bbr_x87_f64_fyl2x) X(bbr_x87_f64_fyl2xp1) X(bbr_x87_f64_atan) X(bbr_x87_f64_tan) X(bbr_x87_f64_sin) X(bbr_x87_f64_cos)
++  X(bbr_x87_f64_fyl2x) X(bbr_x87_f64_fyl2xp1) X(bbr_x87_f64_atan) X(bbr_x87_f64_tan) X(bbr_x87_f64_sin) X(bbr_x87_f64_cos) \
++  X(bbr_vpcmpestrx) X(bbr_vpcmpistrx)
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/helpers/bbr_x87_all.c b/helpers/bbr_x87_all.c
+index 677bc4d..4a58e87 100644
+--- a/helpers/bbr_x87_all.c
++++ b/helpers/bbr_x87_all.c
+@@ -11,6 +11,7 @@
+ #define SOFTFLOAT_FAST_DIV64TO32 1
+ #include "softfloat/bbr_rename.h"
+ #include "bbr_x87.c"
++#include "bbr_pcmpstr.c"
+ #include "softfloat/extF80_roundToInt.c"
+ #include "softfloat/extF80_to_f32.c"
+ #include "softfloat/extF80_to_f64.c"
+diff --git a/shared/prepare/game_check.cpp b/shared/prepare/game_check.cpp
+index 0f95912..d499916 100644
+--- a/shared/prepare/game_check.cpp
++++ b/shared/prepare/game_check.cpp
+@@ -108,6 +108,16 @@ std::optional<Problem> game_problem(const std::string& game, const std::string&
+     std::string title = get("TITLE_ID"), version = get("APP_VER");
+     // A TITLE_ID/APP_VER stored as an integer never equals the strings below, as in Python.
+     auto is_int = [&](const char* k) { auto it = info.find(k); return it != info.end() && it->second.is_int; };
++    if (!is_int("TITLE_ID") && title == "CUSA29578") {
++        const char* experimental = std::getenv("BB_SOP_EXPERIMENTAL");
++        if (!experimental || std::string(experimental) != "1")
++            return Problem{"sop_opt_in", title, version};
++        if (is_int("APP_VER") || (version != "01.00" && version != "01.32"))
++            return Problem{"sop_version", title, version};
++        // The dump's reference hash is not known yet. The AOT library still
++        // has to match the exact linked image at runtime.
++        return std::nullopt;
++    }
+     if (image_hash == SUPPORTED_IMAGE) {
+         bool unreadable = false;
+         bool broken = any_broken(path_join(game, CHECKED_FOLDER), &unreadable);
+@@ -125,6 +135,10 @@ std::optional<Problem> game_problem(const std::string& game, const std::string&
+ std::string game_explain(const Problem& p) {
+     std::string found = "Found " + p.title + " version " + p.version + " (sce_sys/param.sfo).";
+     const std::string& k = p.kind;
++    if (k == "sop_opt_in")
++        return found + " Set BB_SOP_EXPERIMENTAL=1 to prepare Stranger of Paradise for experimental AOT testing.";
++    if (k == "sop_version")
++        return found + " The experimental Stranger of Paradise profile requires version 1.00 or 1.32.";
+     if (k == "missing_update")
+         return found + " bbport needs the 1.09 update merged into the game folder: copy everything from the dumped 1.09 "
+                        "update (e.g. CUSA03173-patch) into the game folder, replacing files (eboot.bin and sce_sys too).";
+diff --git a/src/lower_vector.cpp b/src/lower_vector.cpp
+index 463c77d..0845a24 100644
+--- a/src/lower_vector.cpp
++++ b/src/lower_vector.cpp
+@@ -247,6 +247,22 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     storeVal(A(o->Addr), zx(x), e, false);
+     return true;
+   }
++  case OP_VLOADVECTORMASKED: {
++    auto* o = op->C<IROp_VLoadVectorMasked>();
++    auto* ty = VT(I(e), n);
++    Value* active = B.CreateICmpSLT(lanesI(A(o->Mask), size, e), ConstantAggregateZero::get(ty));
++    Value* addr = B.CreateIntToPtr(memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale), Ptr);
++    // Masked-off lanes are zero and must not access memory (including unmapped pages).
++    return ret(B.CreateMaskedLoad(ty, addr, Align(1), active, ConstantAggregateZero::get(ty)));
++  }
++  case OP_VSTOREVECTORMASKED: {
++    auto* o = op->C<IROp_VStoreVectorMasked>();
++    auto* ty = VT(I(e), n);
++    Value* active = B.CreateICmpSLT(lanesI(A(o->Mask), size, e), ConstantAggregateZero::get(ty));
++    Value* addr = B.CreateIntToPtr(memAddr(o->Addr, o->Offset, o->OffsetType, o->OffsetScale), Ptr);
++    B.CreateMaskedStore(lanesI(A(o->Data), size, e), addr, Align(1), active);
++    return true;
++  }
+   case OP_VLOADNONTEMPORAL: {
+     auto* o = op->C<IROp_VLoadNonTemporal>();
+     def(node, loadVal(B.CreateAdd(A(o->Addr), c64((int64_t)o->Offset)), size, true));
+@@ -880,6 +896,28 @@ bool Lower::emitVectorOp(Ref node, IR::IROp_Header* op) {
+     }
+     return ret(B.CreateCall(m.helper(fn, Dbl, {Dbl}), {toFp(lane0(A(w), 8), 8)}));
+   }
++  case OP_VPCMPESTRX: {
++    auto* o = op->C<IROp_VPCMPESTRX>();
++    Value *lhs = A(o->LHS), *rhs = A(o->RHS);
++    Value* r = B.CreateCall(m.helper("bbr_vpcmpestrx", I64, {I64, I64, I64, I64, I64, I64, I64}), {
++      B.CreateExtractElement(lhs, (uint64_t)0), B.CreateExtractElement(lhs, (uint64_t)1),
++      B.CreateExtractElement(rhs, (uint64_t)0), B.CreateExtractElement(rhs, (uint64_t)1),
++      A(o->RAX), A(o->RDX), c64(o->Control)
++    });
++    def(node, r);
++    return true;
++  }
++  case OP_VPCMPISTRX: {
++    auto* o = op->C<IROp_VPCMPISTRX>();
++    Value *lhs = A(o->LHS), *rhs = A(o->RHS);
++    Value* r = B.CreateCall(m.helper("bbr_vpcmpistrx", I64, {I64, I64, I64, I64, I64}), {
++      B.CreateExtractElement(lhs, (uint64_t)0), B.CreateExtractElement(lhs, (uint64_t)1),
++      B.CreateExtractElement(rhs, (uint64_t)0), B.CreateExtractElement(rhs, (uint64_t)1),
++      c64(o->Control)
++    });
++    def(node, r);
++    return true;
++  }
+   default: return false;
+   }
+ }
+diff --git a/src/player.cpp b/src/player.cpp
+index 52bfba3..bab6250 100644
+--- a/src/player.cpp
++++ b/src/player.cpp
+@@ -288,6 +288,12 @@ int playerMain(int argc, char** argv) {
+   { const std::string e = readGameMeta(game.generic_string(), meta); if (!e.empty()) { cleanup(); die(e); } }
+   const std::string &titleId = meta.titleId, &version = meta.version, &title = meta.title;
+   printf("  %s (%s), version %s, %s\n", title.c_str(), titleId.c_str(), version.c_str(), game.generic_string().c_str());
++  const bool sop = titleId == "CUSA29578";
++  if (sop) {
++    if (!variantsArg.empty()) { cleanup(); die("Stranger of Paradise cannot use Bloodborne's variant catalog."); }
++    noVariants = true;
++    printf("  Experimental Stranger of Paradise profile: Bloodborne variants disabled.\n");
++  }
+ 
+   // ---- the game image: bb-prepare's code ----
+   step("prepare", "Building the game image (the same step the app runs on the phone)");
+@@ -298,7 +304,7 @@ int playerMain(int argc, char** argv) {
+     std::string text = err;
+     const std::string kCheck = "prepare.GameCheckError: ";
+     if (text.rfind(kCheck, 0) == 0)
+-      die("this game is not supported.\n  " + text.substr(kCheck.size()) + "\nbb-recomp compiles Bloodborne with the 1.09 update merged in (the same check the app makes).");
++      die("this game is not supported.\n  " + text.substr(kCheck.size()));
+     die("the game files could not be read:\n  " + text + "\nThe PKGs or the dump may be damaged: get them again.");
+   }
+   const fs::path boot = data / "boot-linked.bin";
+@@ -373,8 +379,8 @@ int playerMain(int argc, char** argv) {
+   printf("  ELF AArch64 shared object, %.1f MB, needs %s\n", so.size / 1048576.0, [&] { std::string s; for (auto& n : so.needed) s += (s.empty() ? "" : ", ") + n; return s; }().c_str());
+   printf("  ABI version %u, flags 0x%" PRIx64 ", %" PRIu64 " units in %" PRIu64 " functions, sorted and inside the image\n", so.abiVersion, so.abiFlags, so.unitCount, so.funcCount);
+   printf("  image hash %s matches the game image\n", hex16(so.imageHash).c_str());
+-  if (liftFail > 0) printf("  note: %lld functions could not be lifted; the runtime runs them on its own CPU emulation\n", liftFail);
+-  if (trapUnits > 0) printf("  note: %lld units use instructions this tool cannot translate yet; the runtime runs those on its own CPU emulation\n", trapUnits);
++  if (liftFail > 0) printf("  note: %lld functions could not be lifted; execution may stop at a missing AOT entry\n", liftFail);
++  if (trapUnits > 0) printf("  note: %lld units use instructions this tool cannot translate yet; execution may trap\n", trapUnits);
+ 
+   // ---- write ----
+   step("finish", "Writing the result");
+@@ -386,6 +392,13 @@ int playerMain(int argc, char** argv) {
+   if (ec) { ec.clear(); fs::copy_file(work / "libbbaot.so", soOut, fs::copy_options::overwrite_existing, ec); }
+   if (ec) { cleanup(); die("cannot write " + soOut.string() + ": " + ec.message()); }
+   { const std::string e = writeAotJson(jsonOut.string(), meta, so, imageSize, catalogHashHex); if (!e.empty()) { cleanup(); die(e); } }
++  if (sop) {
++    // Retain only the runtime inputs, not the compiler's potentially large temporary objects.
++    for (const char* name : {"boot-linked.bin", "content.bin"}) {
++      fs::copy_file(data / name, aotDir / name, fs::copy_options::overwrite_existing, ec);
++      if (ec) { cleanup(); die(std::string("cannot copy ") + name + ": " + ec.message()); }
++    }
++  }
+   {
+     std::ofstream o(out / "bb-recomp.log", std::ios::binary);
+     o << "bb-recomp " << BBR_TOOL_VERSION << " (LLVM " << LLVM_VERSION_STRING << "), " << isoNow() << "\n" << stats;
+diff --git a/helpers/bbr_pcmpstr.c b/helpers/bbr_pcmpstr.c
+new file mode 100644
+--- /dev/null
++++ b/helpers/bbr_pcmpstr.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: MIT
++// SSE4.2 VPCMPESTRX / VPCMPISTRX helpers, ported from FEXCore's
++// StringCompareFallbacks.cpp and VectorFallbacks.h (MIT).
++#include <stdint.h>
++#include <string.h>
++
++static int32_t bbr_pcmp_get_elem(const uint8_t* vec, int32_t index, uint16_t control) {
++  switch (control & 3u) {
++  case 0: return (int32_t)vec[index];
++  case 1: {
++    uint16_t v;
++    memcpy(&v, vec + (size_t)index * 2u, sizeof(v));
++    return (int32_t)v;
++  }
++  case 2: return (int32_t)(int8_t)vec[index];
++  default: {
++    int16_t v;
++    memcpy(&v, vec + (size_t)index * 2u, sizeof(v));
++    return (int32_t)v;
++  }
++  }
++}
++
++static uint32_t bbr_pcmp_equal_any(const uint8_t* lhs, int32_t valid_lhs, const uint8_t* rhs, int32_t valid_rhs, uint16_t control) {
++  uint32_t result = 0;
++  for (int32_t j = valid_rhs; j >= 0; j--) {
++    result <<= 1;
++    int32_t rhs_val = bbr_pcmp_get_elem(rhs, j, control);
++    for (int32_t i = valid_lhs; i >= 0; i--) {
++      int32_t lhs_val = bbr_pcmp_get_elem(lhs, i, control);
++      result |= (uint32_t)(rhs_val == lhs_val);
++    }
++  }
++  return result;
++}
++
++static uint32_t bbr_pcmp_ranges(const uint8_t* lhs, int32_t valid_lhs, const uint8_t* rhs, int32_t valid_rhs, uint16_t control) {
++  uint32_t result = 0;
++  for (int32_t j = valid_rhs; j >= 0; j--) {
++    result <<= 1;
++    int32_t elem = bbr_pcmp_get_elem(rhs, j, control);
++    for (int32_t i = (valid_lhs - 1) | 1; i >= 0; i -= 2) {
++      int32_t hi = bbr_pcmp_get_elem(lhs, i, control);
++      int32_t lo = bbr_pcmp_get_elem(lhs, i - 1, control);
++      result |= (uint32_t)(hi >= elem && lo <= elem);
++    }
++  }
++  return result;
++}
++
++static uint32_t bbr_pcmp_equal_each(const uint8_t* lhs, int32_t valid_lhs, const uint8_t* rhs, int32_t valid_rhs, uint16_t control) {
++  int32_t upper_limit = (16 >> (control & 1u)) - 1;
++  int32_t max_valid = valid_lhs > valid_rhs ? valid_lhs : valid_rhs;
++  int32_t min_valid = valid_lhs < valid_rhs ? valid_lhs : valid_rhs;
++  uint32_t result = (1u << (uint32_t)(upper_limit - max_valid)) - 1u;
++  result <<= (uint32_t)(max_valid - min_valid);
++  for (int32_t i = min_valid; i >= 0; i--) {
++    result <<= 1;
++    result |= (uint32_t)(bbr_pcmp_get_elem(lhs, i, control) == bbr_pcmp_get_elem(rhs, i, control));
++  }
++  return result;
++}
++
++static uint32_t bbr_pcmp_equal_ordered(const uint8_t* lhs, int32_t valid_lhs, const uint8_t* rhs, int32_t valid_rhs, uint16_t control) {
++  int32_t upper_limit = (16 >> (control & 1u)) - 1;
++  if (valid_lhs == -1) return (2u << (uint32_t)upper_limit) - 1u;
++  uint32_t result = 0;
++  int32_t initial = valid_rhs == upper_limit ? valid_rhs : valid_rhs - valid_lhs;
++  for (int32_t j = initial; j >= 0; j--) {
++    result <<= 1;
++    uint32_t val = 1u;
++    int32_t rem = valid_rhs - j;
++    int32_t start = rem < valid_lhs ? rem : valid_lhs;
++    for (int32_t i = start; i >= 0; i--) {
++      val &= (uint32_t)(bbr_pcmp_get_elem(lhs, i, control) == bbr_pcmp_get_elem(rhs, i + j, control));
++    }
++    result |= val;
++  }
++  return result;
++}
++
++static uint32_t bbr_pcmp_main(const uint8_t* lhs, int32_t valid_lhs, const uint8_t* rhs, int32_t valid_rhs, uint16_t control) {
++  uint32_t agg;
++  switch ((control >> 2) & 3u) {
++  case 0: agg = bbr_pcmp_equal_any(lhs, valid_lhs, rhs, valid_rhs, control); break;
++  case 1: agg = bbr_pcmp_ranges(lhs, valid_lhs, rhs, valid_rhs, control); break;
++  case 2: agg = bbr_pcmp_equal_each(lhs, valid_lhs, rhs, valid_rhs, control); break;
++  default: agg = bbr_pcmp_equal_ordered(lhs, valid_lhs, rhs, valid_rhs, control); break;
++  }
++  int32_t upper_limit = (16 >> (control & 1u)) - 1;
++  uint32_t flags = 0;
++  if (valid_rhs < upper_limit) flags |= 0x4u;
++  if (valid_lhs < upper_limit) flags |= 0x8u;
++
++  uint32_t result = agg;
++  switch ((control >> 4) & 3u) {
++  case 1: result ^= ((2u << (uint32_t)upper_limit) - 1u); break;
++  case 3: result ^= ((1u << (uint32_t)(valid_rhs + 1)) - 1u); break;
++  default: break;
++  }
++  if (result != 0u) flags |= 0x2u;
++  if ((result & 1u) != 0u) flags |= 0x1u;
++  return result | (flags << 28);
++}
++
++static int32_t bbr_pcmp_explicit_len(uint64_t reg, uint16_t control) {
++  int64_t val = ((control >> 8) & 1u) ? (int64_t)reg : (int64_t)(int32_t)reg;
++  int64_t limit = (control & 1u) ? 8 : 16;
++  if (val < -limit || val > limit) return (int32_t)limit;
++  return val < 0 ? (int32_t)(-val) : (int32_t)val;
++}
++
++static int32_t bbr_pcmp_implicit_len(const uint8_t* data, uint16_t control) {
++  int32_t len = 0;
++  if (control & 1u) {
++    while (len < 8) {
++      uint16_t el;
++      memcpy(&el, data + (size_t)len * 2u, sizeof(el));
++      if (el == 0) break;
++      len++;
++    }
++  } else {
++    while (len < 16 && data[len] != 0) len++;
++  }
++  return len;
++}
++
++uint64_t bbr_vpcmpestrx(uint64_t lhs_lo, uint64_t lhs_hi, uint64_t rhs_lo, uint64_t rhs_hi, uint64_t rax, uint64_t rdx, uint64_t control) {
++  uint8_t lhs[16], rhs[16];
++  memcpy(lhs, &lhs_lo, 8); memcpy(lhs + 8, &lhs_hi, 8);
++  memcpy(rhs, &rhs_lo, 8); memcpy(rhs + 8, &rhs_hi, 8);
++  uint16_t ctrl = (uint16_t)control;
++  int32_t valid_lhs = bbr_pcmp_explicit_len(rax, ctrl) - 1;
++  int32_t valid_rhs = bbr_pcmp_explicit_len(rdx, ctrl) - 1;
++  return (uint64_t)bbr_pcmp_main(lhs, valid_lhs, rhs, valid_rhs, ctrl);
++}
++
++uint64_t bbr_vpcmpistrx(uint64_t lhs_lo, uint64_t lhs_hi, uint64_t rhs_lo, uint64_t rhs_hi, uint64_t control) {
++  uint8_t lhs[16], rhs[16];
++  memcpy(lhs, &lhs_lo, 8); memcpy(lhs + 8, &lhs_hi, 8);
++  memcpy(rhs, &rhs_lo, 8); memcpy(rhs + 8, &rhs_hi, 8);
++  uint16_t ctrl = (uint16_t)control;
++  int32_t valid_lhs = bbr_pcmp_implicit_len(lhs, ctrl) - 1;
++  int32_t valid_rhs = bbr_pcmp_implicit_len(rhs, ctrl) - 1;
++  return (uint64_t)bbr_pcmp_main(lhs, valid_lhs, rhs, valid_rhs, ctrl);
++}

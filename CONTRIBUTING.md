@@ -26,6 +26,13 @@ Use [ISSUE_TEMPLATE.md](ISSUE_TEMPLATE.md). Remove account names, device serial 
 
 Be respectful. Discuss technical decisions and evidence rather than attacking individuals. Credit contributors and upstream maintainers. Keep issues focused on this project; piracy requests and abusive or unrelated content will be removed.
 
-## Before submitting implementation code
+## Sending a change
 
-The local prototype is not yet published. Please coordinate through an issue before major work, and do not submit proprietary or generated game-derived content. Once implementation sources are reviewed, each component will be distributed under its applicable upstream-compatible license; documentation and original contributions must have clear provenance.
+Fork the repository, create a focused branch from `main` and open a pull request. For large changes, describe your approach in an issue first. See [BUILD.md](BUILD.md) for toolchains and private dependency boundaries.
+
+- Run `python -m unittest discover -s tests -v`. For player changes, rebuild Controller Lab and report the device, mapping and lifecycle steps tested.
+- For performance work, attach small sanitized tables with frame counts, elapsed time and p95. Record scene and output dimensions separately. Include failures and compare matched runs in both orders.
+- For renderer changes, verify the arena through a storm and compare both field entry paths. State which checks remain untested.
+- For upstream patches, name the base commit, include the applicable notices and run `git apply --check` on a clean base. Review the staged diff for private files before pushing.
+
+A game copy is unnecessary for controller tests, documentation, build tooling and analysis of the published CSV.

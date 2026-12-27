@@ -1,0 +1,3593 @@
+diff --git a/cpu/guest_cpu_aot.cpp b/cpu/guest_cpu_aot.cpp
+index 781970b..c403be8 100644
+--- a/cpu/guest_cpu_aot.cpp
++++ b/cpu/guest_cpu_aot.cpp
+@@ -99,6 +99,7 @@ struct Engine {
+     void* so = nullptr;
+     const UnitEntry* units = nullptr;
+     uint64_t count = 0;
++    uint64_t image_hash = 0;
+     const uint64_t* hashes = nullptr;
+     const uint8_t* extra = nullptr;   // per unit: a switch case body (belongs to the preceding unit's function)
+     uint64_t text_end = 0;
+@@ -713,6 +714,7 @@ void Load(const char* path) {
+     E.so = so;
+     E.units = units;
+     E.count = *count;
++    E.image_hash = *image_hash;
+     E.hashes = hashes;
+     E.extra = extra;
+     E.text_end = *text_end;
+@@ -742,10 +744,48 @@ void Load(const char* path) {
+                 (unsigned long long)E.trap_units);
+ }
+ 
++// Optional corrected AOT unit, tied to the same image hash as the main AOT library.
++struct Supplement { UnitFn entry; uint64_t* base; uint64_t vaddr; };
++static std::vector<Supplement> supplements;
++static uint64_t sop_trace_idx = UINT64_MAX;
++void LoadSupplement() {
++    if (E.image_hash == 0x499bb6853122c94full && std::getenv("BB_SOP_TRACE")) {
++        auto* it = std::lower_bound(E.units, E.units + E.count, uint64_t(0x594d90), [](const UnitEntry& u, uint64_t v) { return u.vaddr < v; });
++        if (it != E.units + E.count && it->vaddr == 0x594d90) {
++            sop_trace_idx = static_cast<uint64_t>(it - E.units);
++            if (E.dirty_flags) __atomic_store_n(&E.dirty_flags[sop_trace_idx], uint8_t(1), __ATOMIC_RELEASE);
++        }
++    }
++    const char* paths=std::getenv("BB_AOT_SUPPLEMENT");
++    if (!paths || !*paths) return;
++    std::string list(paths);
++    size_t pos=0;
++    do {
++        size_t end=list.find(':',pos);
++        auto path=list.substr(pos,end==std::string::npos ? end : end-pos);
++        void* library=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
++        if (!library) { std::fprintf(stderr,"AOT supplement: %s\n",dlerror()); Fatal("cannot load supplemental AOT unit"); }
++        auto* hash=static_cast<const uint64_t*>(dlsym(library,"bbr_overlay_hash"));
++        auto* vaddr=static_cast<const uint64_t*>(dlsym(library,"bbr_overlay_vaddr"));
++        auto* base=static_cast<uint64_t*>(dlsym(library,"bbr_overlay_base"));
++        auto entry=reinterpret_cast<UnitFn>(dlsym(library,"bbr_overlay_entry"));
++        if (!hash || *hash!=E.image_hash || !vaddr || !base || !entry || !Lookup(*vaddr))
++            Fatal("supplemental AOT unit does not match the main library");
++        auto* it = std::lower_bound(E.units, E.units + E.count, *vaddr, [](const UnitEntry& u, uint64_t v) { return u.vaddr < v; });
++        if (it == E.units + E.count || it->vaddr != *vaddr)
++            Fatal("supplemental AOT unit missing from unit list");
++        DirtyOne(static_cast<uint64_t>(it - E.units));
++        supplements.push_back({entry,base,*vaddr});
++        std::printf("AOT supplement: verified unit +%#llx\n", (unsigned long long)*vaddr);
++        if (end==std::string::npos) break;
++        pos=end+1;
++    } while (pos<list.size());
++}
+ void OpenImage(uintptr_t base, size_t size) {
+     E.base = base;
+     E.size = std::min<size_t>(size, 0xFFFFFFF0u);
+     *static_cast<uint64_t*>(dlsym(E.so, "bbr_image_base")) = base;
++    for (const auto& supplement : supplements) *supplement.base=base;
+ }
+ }  // namespace
+ 
+@@ -798,6 +838,40 @@ BBR_EXPORT void bbr_dispatch_tail(GuestState* s) {
+ }
+ // A dirty unit's entry check (bbr_dirty[i] set): the patch variant of the function when the library has one, else the game stops.
+ BBR_EXPORT void bbr_dirty_entry(GuestState* s, uint64_t vaddr) {
++    if (vaddr == 0x594d90 && sop_trace_idx != UINT64_MAX) {
++        uint64_t ret = *reinterpret_cast<const uint64_t*>(s->gregs[RSP]);
++        uint64_t rbp = s->gregs[RBP];
++        std::printf("SOP TRACE 0x594d90: rdi=%#llx ret=+%#llx", (unsigned long long)s->gregs[RDI], (unsigned long long)(ret - E.base));
++        for (int k = 0; k < 8 && rbp > E.base && (rbp & 7) == 0; ++k) {
++            uint64_t ra = *reinterpret_cast<const uint64_t*>(rbp + 8);
++            uint64_t nxt = *reinterpret_cast<const uint64_t*>(rbp);
++            std::printf(" <- +%#llx", (unsigned long long)(ra - E.base));
++            if (nxt <= rbp) break;
++            rbp = nxt;
++        }
++        std::printf("\n"); std::fflush(stdout);
++        if (E.dirty_flags) __atomic_store_n(&E.dirty_flags[sop_trace_idx], uint8_t(0), __ATOMIC_RELEASE);
++        E.fns[sop_trace_idx](s);
++        return;
++    }
++    for (const auto& supplement : supplements) {
++        if (vaddr==supplement.vaddr) { supplement.entry(s); return; }
++    }
++    // SOP 01.00: verified libc exports that contain unsupported SSE4.2 string operations.
++    // These C library functions have equivalent native ARM64 contracts.
++    if (E.image_hash == 0x499bb6853122c94full) {
++        void* fn = nullptr;
++        switch (vaddr) {
++        case 0x38a2cc0: fn = reinterpret_cast<void*>(static_cast<const void*(*)(const void*, int, size_t)>(std::memchr)); break;
++        case 0x38a3800: fn = reinterpret_cast<void*>(static_cast<const char*(*)(const char*, int)>(std::strchr)); break;
++        case 0x38a3880: fn = reinterpret_cast<void*>(std::strlen); break;
++        case 0x38a38e0: fn = reinterpret_cast<void*>(std::strncmp); break;
++        case 0x38a39b0: fn = reinterpret_cast<void*>(std::strncpy); break;
++        case 0x38a3b80: fn = reinterpret_cast<void*>(+[](const char* str, size_t max) -> size_t { return str ? strnlen(str,max) : 0; }); break;
++        case 0x38a3c00: fn = reinterpret_cast<void*>(static_cast<const char*(*)(const char*, int)>(std::strrchr)); break;
++        }
++        if (fn) { HostCall(s, fn, Current()); return; }
++    }
+     if (UnitFn variant = VariantRedirect(vaddr)) { variant(s); return; }  // a patch variant of this unit is active (guest_cpu_aot_hooks.inc)
+     s->rip = E.base + vaddr;
+     NoteMiss(s, E.base + vaddr, Current(), MissKind::Patched);
+@@ -908,6 +982,7 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
+     bbnative::InitStubs(map);
+     Load(path);
+     if (!E.on) Fatal("the unit library could not be loaded (see the lines above)");
++    LoadSupplement();
+     std::printf("AOT: native code only: a miss is logged to %s and stops the game\n", E.miss_log);
+     // BB_AOT_CPUID_LOG=1: the CPUID leaves and XGETBV(0) the game can read (cpu/guest_cpu_cpuid.h).
+     if (const char* cl = std::getenv("BB_AOT_CPUID_LOG"); cl && cl[0] == '1') {
+@@ -932,6 +1007,20 @@ void guest_cpu_init(void* (*map)(size_t size, int prot)) {
+ 
+ void guest_cpu_set_panic_text(size_t (*get)(char* out, size_t size)) { E.panic_text = get; }
+ 
++int guest_cpu_verify_image(const unsigned char* image, size_t size) {
++    uint64_t hash = 1469598103934665603ull;
++    for (size_t i = 0; i < size; ++i) {
++        hash ^= image[i];
++        hash *= 1099511628211ull;
++    }
++    if (!E.on || hash != E.image_hash) {
++        std::fprintf(stderr, "AOT image hash mismatch: expected %#llx, got %#llx\n",
++                     (unsigned long long)E.image_hash, (unsigned long long)hash);
++        return 0;
++    }
++    return 1;
++}
++
+ void guest_cpu_code(uintptr_t base, size_t size) {
+     if (!E.on) return;
+     if (E.ranges.size() < 64) E.ranges.emplace_back(base, size);
+diff --git a/src/guest_cpu.h b/src/guest_cpu.h
+index 7517e16..4ea38fb 100644
+--- a/src/guest_cpu.h
++++ b/src/guest_cpu.h
+@@ -30,6 +30,10 @@ typedef struct { uint64_t gpr[GUEST_GPRS]; uint64_t rip; } GuestRegs;
+ void guest_cpu_init(void *(*map)(size_t size, int prot));
+ /* Guest code lives in [base, base + size) (the image, import traps). */
+ void guest_cpu_code(uintptr_t base, size_t size);
++#if defined(__aarch64__)
++/* Validate the original flat image against the AOT library, before relocations. */
++int guest_cpu_verify_image(const unsigned char *image, size_t size);
++#endif
+ /* The game's image: the base of the first guest_cpu_code range (0 before it). Guest addresses
+  * minus this are the eboot's own addresses (its ELF vaddrs, as the patch files and the AOT
+  * library's units use). The image is mapped where runtime_low_map put it, not at a fixed
+diff --git a/src/probe.c b/src/probe.c
+index 4bd20d9..60f53be 100644
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -554,6 +554,13 @@ static void thread_dump(int sig, siginfo_t *info, void *context) {
+ }
+ static void watchdog(int sig, siginfo_t *info, void *context) {
+     (void)info;
++    const uint64_t flips=bbgpu_flip_count();
++    char fmsg[64]="Runtime: total flips="; size_t fp=21;
++    char rev[24]; int rn=0; uint64_t fv=flips;
++    do { rev[rn++]=(char)('0'+(fv%10)); fv/=10; } while (fv);
++    while (rn--) fmsg[fp++]=rev[rn];
++    fmsg[fp++]='\n';
++    { ssize_t w_=write(2,fmsg,fp); (void)w_; }
+     const char head[]="STOP: watchdog timeout; thread stacks:\n";
+     { ssize_t written_=write(2,head,sizeof(head)-1); (void)written_; }
+     dump_frames(context);
+@@ -617,7 +624,12 @@ static void *stall_watch(void *arg) {
+     while (nanosleep(&left,&left) && errno==EINTR) {}
+     /* BB_STALL_DUMP_ALWAYS=1 (diagnostics): the dump also when frames were shown, to try it. */
+     const char *always=getenv("BB_STALL_DUMP_ALWAYS");
+-    if (bbgpu_flip_count() && !(always && always[0]=='1')) return NULL;
++    const uint64_t flips=bbgpu_flip_count();
++    if (flips) {
++        printf("Runtime: %u s checkpoint: flips=%" PRIu64 " (%.1f FPS)\n",seconds,flips,(double)flips/(seconds?seconds:1));
++        fflush(stdout);
++        if (!(always && always[0]=='1')) return NULL;
++    }
+     printf("Stall: no frame shown %u s after the game's code started (BB_STALL_DUMP=0 turns this off); "
+            "the threads (name, state, CPU time) and their frames:\n",seconds);
+     stall_threads(0);
+@@ -820,7 +832,7 @@ int main(int argc, char **argv) {
+ #endif
+     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
+     check_cpu();
+-    int cpu_only = 0, strict_imports = 0;
++    int cpu_only = 0, strict_imports = 0, sop = 0;
+     unsigned timeout_seconds = 10;
+     const char *content_profile=NULL, *app0=NULL, *user_dir=NULL;
+     /* --patches may repeat (the Thor's settings choose pre-compiled parts): applied in order. */
+@@ -831,6 +843,7 @@ int main(int argc, char **argv) {
+     for (int i = 2; i < argc; ++i) {
+         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
+         else if (!strcmp(argv[i], "--strict-imports")) strict_imports = 1;
++        else if (!strcmp(argv[i], "--sop")) sop = 1;
+         else if (!strcmp(argv[i], "--content-profile") && i+1<argc) content_profile=argv[++i];
+         else if (!strcmp(argv[i], "--app0") && i+1<argc) app0=argv[++i];
+         else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
+@@ -846,9 +859,20 @@ int main(int argc, char **argv) {
+         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
+     }
+     if (argc < 2) {
+-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--content-profile file] [--app0 dir] [--user dir] [--patches file]... [--fallback-patches file]... [--timeout seconds] | --vulkan-only\n", argv[0]);
++        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--sop] [--content-profile file] [--app0 dir] [--user dir] [--patches file]... [--fallback-patches file]... [--timeout seconds] | --vulkan-only\n", argv[0]);
+         return 1;
+     }
++    if (sop && (!app0 || patch_count || fallback_count))
++        fail("--sop requires --app0 and cannot use Bloodborne patches");
++    if (sop) {
++        char sfo[4096], serial[16]="", version[16]="";
++        snprintf(sfo,sizeof(sfo),"%s/sce_sys/param.sfo",app0);
++        sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
++        sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
++        if (strcmp(serial,"CUSA29578") || (strcmp(version,"01.00") && strcmp(version,"01.32")))
++            fail("--sop requires Stranger of Paradise CUSA29578 1.00 or 1.32");
++        puts("Experimental Stranger of Paradise runtime: Bloodborne game hooks disabled");
++    }
+     if (content_profile) {
+         FILE *profile=fopen(content_profile,"rb");
+         unsigned char data[28];
+@@ -872,6 +896,8 @@ int main(int argc, char **argv) {
+         sfo_value(sfo,"TITLE_ID",serial,sizeof(serial),NULL);
+         sfo_value(sfo,"TITLE",title,sizeof(title),NULL);
+         sfo_value(sfo,"APP_VER",version,sizeof(version),NULL);
++        if (!strcmp(serial,"CUSA29578") && !sop)
++            fail("Stranger of Paradise requires --sop");
+         runtime_net_configure(app0,serial,title,version);
+     }
+     bbgpu_register_kernel();
+@@ -999,6 +1025,9 @@ int main(int argc, char **argv) {
+     image = allocate(round_page(size));
+     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
+     fclose(f);
++#if defined(__aarch64__)
++    if (sop && !guest_cpu_verify_image(image, size)) fail("AOT library does not match the game image");
++#endif
+     if (!cpu_only) {
+         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
+         uint32_t attributes=0;
+@@ -1028,6 +1057,8 @@ int main(int argc, char **argv) {
+         t[8] = 0x48; t[9] = 0xb8; memcpy(t + 10, &handler, 8);
+         t[18] = 0xff; t[19] = 0xe0;
+     }
++    unsigned char *missing_imports = sop ? calloc(import_count ? import_count : 1, 1) : NULL;
++    if (sop && !missing_imports) fail("cannot allocate import diagnostics");
+     for (uint64_t i = 0; i < nr; ++i) {
+         uintptr_t value = relocs[i].kind == 2 ? (uintptr_t)(data_traps + page_size * relocs[i].value + relocs[i].addend)
+                         : relocs[i].kind == 1 ? (uintptr_t)(traps + 32 * relocs[i].value)
+@@ -1040,13 +1071,25 @@ int main(int argc, char **argv) {
+                 uint64_t address=bindings[relocs[i].value];
+                 if (binding_kinds[relocs[i].value]!=relocs[i].kind || !mapped(segments,ns,address,relocs[i].addend+1)) fail("native export kind/range mismatch");
+                 value=(uintptr_t)image+address+relocs[i].addend;
++            } else if (sop) {
++                missing_imports[relocs[i].value] = 1;
+             }
+         }
+         memcpy(image + relocs[i].target, &value, 8);
+     }
++    if (sop) {
++        uint64_t missing = 0;
++        for (uint64_t i = 0; i < import_count; ++i) {
++            if (!missing_imports[i]) continue;
++            printf("SOP unresolved import [%" PRIu64 "]: %s (%s)\n", i, names[i], runtime_import_name(names[i]));
++            ++missing;
++        }
++        printf("SOP import census: %" PRIu64 " unresolved of %" PRIu64 " imports\n", missing, import_count);
++        free(missing_imports);
++    }
+     runtime_net_image_mapped(image, size); /* online modules that read the original code */
+     for (int i=0;i<patch_count;++i) apply_patches(patch_files[i], segments, ns, relocs, nr);
+-    if (!cpu_only) {
++    if (!cpu_only && !sop) {
+         bbgpu_patch_image(image, size);
+         if (fallback_count && !bbgpu_frame_hooks_installed()) {
+             printf("Frame rate: hooks not installed: the fallback patches (the game's frame rate patch) apply\n");
+@@ -1065,8 +1108,10 @@ int main(int argc, char **argv) {
+     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
+     runtime_net_image_ready((uintptr_t)image, size); /* online game modules (BBSC) hook it now */
+ #ifndef _WIN32
+-    start_cheats(segments, ns);
+-    runtime_atlas_start(image, size);
++    if (!sop) {
++        start_cheats(segments, ns);
++        runtime_atlas_start(image, size);
++    }
+     /* The guest main thread runs on a stack below 1 TiB like PS4 stacks. */
+     enum { MAIN_STACK=8*1024*1024 };
+     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
+diff --git a/src/runtime.c b/src/runtime.c
+index d0fae6f..15d6848 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -31,8 +31,12 @@ void runtime_set_procparam(void *param) {
+     /* bbport: the game's libc heap settings (SceProcParam +0x30: SceLibcParam; its +0x10.. pointers to
+      * the heap size, delayed and extended allocation flags, initial size). */
+     const uint64_t *p=(const uint64_t *)param;
+-    if (!p || p[0]<0x38 || !p[6]) return;
+-    const uint64_t *libc=(const uint64_t *)p[6];
++    if (!p || p[0]<0x38) return;
++    /* SDK 9 process parameters include one additional field before SceLibcParam. */
++    const unsigned libc_index = p[0]>=0x60 && p[2]>=0x09000000 ? 7 : 6;
++    if (!p[libc_index]) return;
++    const uint64_t *libc=(const uint64_t *)p[libc_index];
++    if (libc[0]<0x10 || libc[0]>0x1000) return;
+     printf("Runtime: libc param size %#llx, entries %u", (unsigned long long)libc[0], (unsigned)libc[1]);
+     static const char *names[]={"heap size","delayed alloc","extended alloc","initial size"};
+     for (int i=0;i<4 && (uint64_t)(2+i)*8<libc[0];++i) {
+@@ -209,29 +213,29 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
+     if (!(capabilities & 1)) return 0;
+     if (is_data) {
+         static int32_t need_libc_internal = 1; /* SDK marker variable referenced by Fios2 */
+-        if (!strcmp(name, "f7uOxY9mM1U#p#J")) return (uintptr_t)&stack_canary;
++        if (!strcmp(name, "f7uOxY9mM1U#p#J") || !strcmp(name, "f7uOxY9mM1U#5#5")) return (uintptr_t)&stack_canary;
+         if (!strcmp(name, "ZT4ODD2Ts9o#libSceLibcInternal")) return (uintptr_t)&need_libc_internal;
+         return 0;
+     }
+     /* Exact scoped imports for CUSA03173; the suffix identifies library/module. */
+-    if (!strcmp(name, "bzQExy189ZI#q#q")) return (uintptr_t)init_env;
+-    if (!strcmp(name, "8G2LB+A3rzg#q#q")) return (uintptr_t)guest_atexit;
+-    if (!strcmp(name, "tsvEmnenz48#q#q")) return (uintptr_t)guest_cxa_atexit;
+-    if (!strcmp(name, "uMei1W9uyNo#q#q")) return (uintptr_t)guest_libc_exit;
++    if (!strcmp(name, "bzQExy189ZI#q#q") || !strcmp(name, "bzQExy189ZI#6#6")) return (uintptr_t)init_env;
++    if (!strcmp(name, "8G2LB+A3rzg#q#q") || !strcmp(name, "8G2LB+A3rzg#6#6")) return (uintptr_t)guest_atexit;
++    if (!strcmp(name, "tsvEmnenz48#q#q") || !strcmp(name, "tsvEmnenz48#6#6")) return (uintptr_t)guest_cxa_atexit;
++    if (!strcmp(name, "uMei1W9uyNo#q#q") || !strcmp(name, "uMei1W9uyNo#6#6")) return (uintptr_t)guest_libc_exit;
+     /* Not imported by the current eboot, exposed for ABI tests/future use. */
+     if (!strcmp(name, "H2e8t5ScQGc#q#q")) return (uintptr_t)guest_finalize;
+-    if (!strcmp(name, "3GPpjQdAMTw#q#q")) return (uintptr_t)guard_acquire;
+-    if (!strcmp(name, "9rAeANT2tyE#q#q")) return (uintptr_t)guard_release;
+-    if (!strcmp(name, "2emaaluWzUw#q#q")) return (uintptr_t)guard_abort;
+-    if (!strcmp(name, "Ou3iL1abvng#p#J")) return (uintptr_t)stack_fail;
+-    if (!strcmp(name, "8zTFvBIAIN8#q#q")) return (uintptr_t)guest_memset;
+-    if (!strcmp(name, "Q3VBxCXhUHs#q#q")) return (uintptr_t)guest_memcpy;
+-    if (!strcmp(name, "+P6FRGH4LfA#q#q")) return (uintptr_t)guest_memmove;
+-    if (!strcmp(name, "DfivPArhucg#q#q")) return (uintptr_t)guest_memcmp;
+-    if (!strcmp(name, "j4ViWNHEgww#q#q")) return (uintptr_t)guest_strlen;
+-    if (!strcmp(name, "vNe1w4diLCs#p#J")) return (uintptr_t)guest_tls_get_addr;
+-    if (!strcmp(name, "959qrazPIrg#p#J")) return (uintptr_t)guest_procparam;
+-    if (!strcmp(name, "p5EcQeEeJAE#p#J")) return (uintptr_t)guest_set_heap_api;
++    if (!strcmp(name, "3GPpjQdAMTw#q#q") || !strcmp(name, "3GPpjQdAMTw#6#6")) return (uintptr_t)guard_acquire;
++    if (!strcmp(name, "9rAeANT2tyE#q#q") || !strcmp(name, "9rAeANT2tyE#6#6")) return (uintptr_t)guard_release;
++    if (!strcmp(name, "2emaaluWzUw#q#q") || !strcmp(name, "2emaaluWzUw#6#6")) return (uintptr_t)guard_abort;
++    if (!strcmp(name, "Ou3iL1abvng#p#J") || !strcmp(name, "Ou3iL1abvng#5#5")) return (uintptr_t)stack_fail;
++    if (!strcmp(name, "8zTFvBIAIN8#q#q") || !strcmp(name, "8zTFvBIAIN8#6#6")) return (uintptr_t)guest_memset;
++    if (!strcmp(name, "Q3VBxCXhUHs#q#q") || !strcmp(name, "Q3VBxCXhUHs#6#6")) return (uintptr_t)guest_memcpy;
++    if (!strcmp(name, "+P6FRGH4LfA#q#q") || !strcmp(name, "+P6FRGH4LfA#6#6")) return (uintptr_t)guest_memmove;
++    if (!strcmp(name, "DfivPArhucg#q#q") || !strcmp(name, "DfivPArhucg#6#6")) return (uintptr_t)guest_memcmp;
++    if (!strcmp(name, "j4ViWNHEgww#q#q") || !strcmp(name, "j4ViWNHEgww#6#6")) return (uintptr_t)guest_strlen;
++    if (!strcmp(name, "vNe1w4diLCs#p#J") || !strcmp(name, "vNe1w4diLCs#5#5")) return (uintptr_t)guest_tls_get_addr;
++    if (!strcmp(name, "959qrazPIrg#p#J") || !strcmp(name, "959qrazPIrg#5#5")) return (uintptr_t)guest_procparam;
++    if (!strcmp(name, "p5EcQeEeJAE#p#J") || !strcmp(name, "p5EcQeEeJAE#5#5")) return (uintptr_t)guest_set_heap_api;
+     uintptr_t mutex = runtime_mutex_resolve(name);
+     if (mutex) return mutex;
+     uintptr_t thread = runtime_thread_resolve(name);
+@@ -242,6 +246,8 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
+     if (timer) return timer;
+     uintptr_t sema = runtime_sema_resolve(name);
+     if (sema) return sema;
++    uintptr_t eventflag = runtime_eventflag_resolve(name);
++    if (eventflag) return eventflag;
+     uintptr_t rwlock = runtime_rwlock_resolve(name);
+     if (rwlock) return rwlock;
+     uintptr_t memory = runtime_memory_resolve(name);
+@@ -266,6 +272,7 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
+ }
+ static const struct { const char *nid, *symbol; } import_names[]={
+ #include "import_names.inc"
++#include "sop_import_names.inc"
+ };
+ /* Symbol name for a scoped NID, or NULL when this eboot/libc never imports it. */
+ const char *runtime_symbol(const char *nid) {
+diff --git a/src/runtime.h b/src/runtime.h
+index ccbc163..6741101 100644
+--- a/src/runtime.h
++++ b/src/runtime.h
+@@ -169,6 +169,7 @@ void runtime_set_main_tls(const void *data, uint64_t filesz, uint64_t memsz, uin
+ void runtime_thread_attach_main(void);
+ int32_t *runtime_errno(void);
+ uintptr_t runtime_sema_resolve(const char *name);
++uintptr_t runtime_eventflag_resolve(const char *name);
+ void runtime_sema_report(void);
+ unsigned runtime_sema_waiters(uint32_t id);
+ uintptr_t runtime_time_resolve(const char *name);
+@@ -182,6 +183,7 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
+ uintptr_t runtime_kernel_resolve(const char *name);
+ uintptr_t runtime_file_resolve(const char *name);
+ uintptr_t runtime_services_resolve(const char *name);
++uintptr_t runtime_json_resolve(const char *name);
+ /* Online play (runtime_net.c, BB_ONLINE=1): the online module answers the network and PSN imports. */
+ void runtime_net_configure(const char *app0, const char *serial, const char *title, const char *version);
+ int runtime_net_enabled(void);
+diff --git a/src/runtime_audio.c b/src/runtime_audio.c
+index 2bd3e70..58cbd63 100644
+--- a/src/runtime_audio.c
++++ b/src/runtime_audio.c
+@@ -12,6 +12,7 @@
+  * blocking write into the small pipe is the device clock, as the disk driver's was. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -99,7 +100,7 @@ static void sink_close(Port *p) { if (p->stream) SDL_DestroyAudioStream(p->strea
+ static int sink_queued(Port *p) { return SDL_GetAudioStreamQueued(p->stream); }
+ static void sink_put(Port *p, const void *data, int bytes) { SDL_PutAudioStreamData(p->stream,data,bytes); }
+ #else
+-#define MIX_FRAMES 512
++#define MIX_FRAMES 256
+ static int fifo_fd=-1;
+ static int audio_backend(void) {
+     if (sdl_ready<0) {
+@@ -138,6 +139,22 @@ static void *mixer_thread(void *arg) {
+     static int32_t acc[MIX_FRAMES*2];
+     unsigned char frame[8*4];
+     for (;;) {
++        /* Wait briefly until an active port has a full MIX_FRAMES grain queued so we never pad half-buffers with zeros. */
++        int ready=0;
++        for (int wait=0; wait<25 && !ready; ++wait) {
++            pthread_mutex_lock(&table_lock);
++            for (int id=0;id<PORTS;++id) {
++                Port *p=&ports[id];
++                if (!p->used || !p->sink) continue;
++                const size_t need=(size_t)MIX_FRAMES*(size_t)p->channels*(size_t)p->sample_bytes;
++                pthread_mutex_lock(&p->ring_lock);
++                if (p->ring_len>=need) ready=1;
++                pthread_mutex_unlock(&p->ring_lock);
++                if (ready) break;
++            }
++            pthread_mutex_unlock(&table_lock);
++            if (!ready) usleep(1000);
++        }
+         memset(acc,0,sizeof acc);
+         pthread_mutex_lock(&table_lock);
+         for (int id=0;id<PORTS;++id) {
+@@ -386,12 +403,89 @@ static ABI int32_t audio_last_time(int32_t handle, uint64_t *time) {
+     if (!time) return ERR_INVALID_POINTER;
+     *time=p->last_output_us; return 0;
+ }
++static ABI int32_t audio_mix_pad_spk(int32_t handle, int32_t mix) { (void)handle; (void)mix; return 0; }
++
++/* ---- libSceNgs2 (implemented in runtime_ngs2.c) ---- */
++static int audio_trace_on(void) { static int v = -1; if (v < 0) v = getenv("BB_AUDIO_TRACE") != NULL; return v; }
++static _Atomic uint32_t next_audio_handle=1;
++static uint64_t alloc_handle(void) { return (uint64_t)atomic_fetch_add_explicit(&next_audio_handle,1,memory_order_relaxed)+0x1000; }
++typedef struct { void *buffer; size_t size; } Ngs2BufInfo;
++typedef struct { void *buffer; size_t size; uint32_t wf_type; uint32_t num_ch; } Ngs2RenderInfo;
++extern ABI int32_t ngs2_sys_query_size(const void *opt, Ngs2BufInfo *info);
++extern ABI int32_t ngs2_sys_create(const void *opt, const Ngs2BufInfo *info, uint64_t *handle);
++extern ABI int32_t ngs2_sys_destroy(uint64_t handle, Ngs2BufInfo *info);
++extern ABI int32_t ngs2_sys_render(uint64_t handle, const Ngs2RenderInfo *info, uint32_t num);
++extern ABI int32_t ngs2_rack_query_size(uint32_t rack_id, const void *opt, Ngs2BufInfo *info);
++extern ABI int32_t ngs2_rack_create(uint64_t sys, uint32_t rack_id, const void *opt, const Ngs2BufInfo *info, uint64_t *handle);
++extern ABI int32_t ngs2_rack_destroy(uint64_t rack, Ngs2BufInfo *info);
++extern ABI int32_t ngs2_rack_get_voice(uint64_t rack, uint32_t index, uint64_t *handle);
++extern ABI int32_t ngs2_voice_control(uint64_t voice, const void *param);
++extern ABI int32_t ngs2_voice_state(uint64_t voice, void *state, size_t size);
++extern ABI int32_t ngs2_voice_state_flags(uint64_t voice, uint32_t *flags);
++
++/* ---- libSceAudiodec (silent decoder handles) ---- */
++static ABI int32_t audiodec_ok(void) { return 0; }
++static ABI int32_t audiodec_create(const void *ctrl, uint32_t type) {
++    int32_t h=(int32_t)(alloc_handle() & 0x7fffffff);
++    if (audio_trace_on()) fprintf(stderr,"AUDTRACE audiodec_create type=0x%x ctrl=%p h=0x%x\n",type,ctrl,h);
++    return h;
++}
++static ABI int32_t audiodec_handle_ok(int32_t handle) { (void)handle; return 0; }
++static ABI int32_t audiodec_decode(int32_t handle, void *ctrl) {
++    static _Atomic uint32_t dc=0;
++    if (audio_trace_on() && atomic_fetch_add_explicit(&dc,1,memory_order_relaxed)<16)
++        fprintf(stderr,"AUDTRACE audiodec_decode h=0x%x ctrl=%p\n",handle,ctrl);
++    return 0;
++}
++
++/* ---- libSceAudio3d ---- */
++static ABI int32_t audio3d_ok(void) { return 0; }
++static ABI int32_t audio3d_port_open(int32_t user, const void *param, uint32_t *port_id, uint32_t *res) {
++    (void)user; (void)param;
++    if (port_id) *port_id=(uint32_t)alloc_handle();
++    if (res) *res=0;
++    if (audio_trace_on()) fprintf(stderr,"AUDTRACE audio3d_port_open id=0x%x\n",port_id?*port_id:0);
++    return 0;
++}
++static ABI int32_t audio3d_obj_reserve(uint32_t port_id, uint32_t *obj_id) {
++    (void)port_id; if (obj_id) *obj_id=(uint32_t)alloc_handle(); return 0;
++}
++static ABI int32_t audio3d_bed_write(uint32_t port_id, const void *buf, uint32_t frames, const void *attr) {
++    static _Atomic uint32_t bc=0;
++    if (audio_trace_on() && atomic_fetch_add_explicit(&bc,1,memory_order_relaxed)<8)
++        fprintf(stderr,"AUDTRACE audio3d_bed_write port=0x%x frames=%u\n",port_id,frames);
++    (void)buf; (void)attr; return 0;
++}
++static ABI int32_t audio3d_out_open(uint32_t port_id, int32_t user, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param) {
++    (void)port_id; if (!initialized) audio_init();
++    return audio_open(user,type,index,len,freq,param);
++}
++static ABI int32_t audio3d_out_close(int32_t handle) { return audio_close(handle); }
++static ABI int32_t audio3d_out_output(int32_t handle, const void *data) { return audio_output(handle,data); }
++static ABI int32_t audio3d_out_outputs(const OutputParam *params, uint32_t count) { return audio_outputs(params,count); }
+ 
+ static const RuntimeExport exports[]={
+     {"sceAudioOutInit",audio_init}, {"sceAudioOutOpen",audio_open}, {"sceAudioOutClose",audio_close},
+     {"sceAudioOutOutput",audio_output}, {"sceAudioOutOutputs",audio_outputs},
+     {"sceAudioOutSetVolume",audio_volume}, {"sceAudioOutGetPortState",audio_state},
+-    {"sceAudioOutGetLastOutputTime",audio_last_time},
++    {"sceAudioOutGetLastOutputTime",audio_last_time}, {"sceAudioOutSetMixLevelPadSpk",audio_mix_pad_spk},
++    {"sceNgs2SystemQueryBufferSize",ngs2_sys_query_size}, {"sceNgs2SystemCreate",ngs2_sys_create},
++    {"sceNgs2SystemDestroy",ngs2_sys_destroy}, {"sceNgs2SystemRender",ngs2_sys_render},
++    {"sceNgs2RackQueryBufferSize",ngs2_rack_query_size}, {"sceNgs2RackCreate",ngs2_rack_create},
++    {"sceNgs2RackDestroy",ngs2_rack_destroy}, {"sceNgs2RackGetVoiceHandle",ngs2_rack_get_voice},
++    {"sceNgs2VoiceControl",ngs2_voice_control}, {"sceNgs2VoiceGetState",ngs2_voice_state},
++    {"sceNgs2VoiceGetStateFlags",ngs2_voice_state_flags},
++    {"sceAudiodecInitLibrary",audiodec_ok}, {"sceAudiodecTermLibrary",audiodec_ok},
++    {"sceAudiodecCreateDecoder",audiodec_create}, {"sceAudiodecDeleteDecoder",audiodec_handle_ok},
++    {"sceAudiodecClearContext",audiodec_handle_ok}, {"sceAudiodecDecode",audiodec_decode},
++    {"sceAudio3dInitialize",audio3d_ok}, {"sceAudio3dTerminate",audio3d_ok},
++    {"sceAudio3dPortOpen",audio3d_port_open}, {"sceAudio3dPortClose",audiodec_handle_ok},
++    {"sceAudio3dPortAdvance",audiodec_handle_ok}, {"sceAudio3dPortPush",audiodec_handle_ok},
++    {"sceAudio3dPortSetAttribute",audiodec_handle_ok},
++    {"sceAudio3dObjectReserve",audio3d_obj_reserve}, {"sceAudio3dObjectUnreserve",audiodec_handle_ok},
++    {"sceAudio3dObjectSetAttributes",audiodec_handle_ok}, {"sceAudio3dBedWrite2",audio3d_bed_write},
++    {"sceAudio3dAudioOutOpen",audio3d_out_open}, {"sceAudio3dAudioOutClose",audio3d_out_close},
++    {"sceAudio3dAudioOutOutput",audio3d_out_output}, {"sceAudio3dAudioOutOutputs",audio3d_out_outputs},
+ };
+ uintptr_t runtime_audio_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+ void runtime_audio_report(void) { printf("Runtime: audio ports opened=%zu, buffers output=%zu\n",ports_opened,buffers_out); }
+diff --git a/src/runtime_content.c b/src/runtime_content.c
+index 9ba5f54..50746fa 100644
+--- a/src/runtime_content.c
++++ b/src/runtime_content.c
+@@ -41,6 +41,17 @@ static ABI int32_t module_load(uint16_t id) {
+     else printf("Runtime: system module 0x%x loaded (host implementation)\n",id);
+     return 0;
+ }
++static ABI int32_t module_load_arg(uint32_t id,uint64_t args,const void *argp,uint32_t flags,int32_t *res) {
++    (void)args; (void)argp; (void)flags;
++    if (res) *res=0;
++    return module_load((uint16_t)id);
++}
++static ABI int32_t entitlement_key(uint32_t id,void *key) {
++    (void)id;
++    if (!key) return PARAMETER;
++    memset(key,0,16);
++    return 0;
++}
+ static ABI int32_t module_loaded(uint16_t id) {
+     if (!id) return INVALID_ID;
+     return module_refs[id] ? 0 : NOT_LOADED;
+@@ -127,11 +138,13 @@ static ABI int32_t addon_list(uint32_t service,void *list,uint32_t capacity,uint
+     ++lists; return 0;
+ }
+ uintptr_t runtime_content_resolve(const char *name) {
+-    if (!strcmp(name,"g8cM39EUZ6o#M#N")) return (uintptr_t)module_load;
+-    if (!strcmp(name,"fMP5NHUOaMk#M#N")) return (uintptr_t)module_loaded;
+-    if (!strcmp(name,"eR2bZFAAU0Q#M#N")) return (uintptr_t)module_unload;
+-    if (!strcmp(name,"R9lA82OraNs#c#d")) return (uintptr_t)content_init;
+-    if (!strcmp(name,"99b82IKXpH4#c#d")) return (uintptr_t)param_int;
++    if (!strcmp(name,"g8cM39EUZ6o#M#N") || !strcmp(name,"g8cM39EUZ6o#E#F")) return (uintptr_t)module_load;
++    if (!strcmp(name,"hHrGoGoNf+s#E#F")) return (uintptr_t)module_load_arg;
++    if (!strcmp(name,"XTWR0UXvcgs#s#t")) return (uintptr_t)entitlement_key;
++    if (!strcmp(name,"fMP5NHUOaMk#M#N") || !strcmp(name,"fMP5NHUOaMk#E#F")) return (uintptr_t)module_loaded;
++    if (!strcmp(name,"eR2bZFAAU0Q#M#N") || !strcmp(name,"eR2bZFAAU0Q#E#F")) return (uintptr_t)module_unload;
++    if (!strcmp(name,"R9lA82OraNs#c#d") || !strcmp(name,"R9lA82OraNs#s#t")) return (uintptr_t)content_init;
++    if (!strcmp(name,"99b82IKXpH4#c#d") || !strcmp(name,"99b82IKXpH4#s#t")) return (uintptr_t)param_int;
+     if (!strcmp(name,"xnd8BJzAxmk#c#d")) return (uintptr_t)addon_list;
+     return 0;
+ }
+diff --git a/src/runtime_file.c b/src/runtime_file.c
+index 38e4920..f2bec47 100644
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -701,6 +701,7 @@ PAIR(lseek,(int fd,int64_t o,int w),(fd,o,w))
+ PAIR(fstat,(int fd,GuestStat *s),(fd,s))
+ PAIR(stat,(const char *p,GuestStat *s),(p,s))
+ PAIR(getdents,(int fd,char *b,uint64_t n,int64_t *base),(fd,b,n,base))
++static ABI int64_t sce_getdents_3(int fd,char *b,uint64_t n) { return sce(do_getdents(fd,b,n,NULL)); }
+ PAIR(rename,(const char *a,const char *b),(a,b))
+ PAIR(ftruncate,(int fd,int64_t l),(fd,l))
+ PAIR(truncate,(const char *p,int64_t l),(p,l))
+@@ -715,6 +716,8 @@ static ABI int64_t posix_unlink(const char *p) { return posix(path_op(p,2,0)); }
+ static ABI int32_t sce_check_reachability(const char *p) {
+     GuestStat s; return (int32_t)sce(do_stat(p,&s));
+ }
++static ABI int32_t sce_chmod(const char *p,uint32_t mode) { (void)p; (void)mode; return 0; }
++static ABI int32_t sce_utimes(const char *p,const void *tv) { (void)p; (void)tv; return 0; }
+ 
+ static const RuntimeExport exports[]={
+     {"sceKernelOpen",sce_open}, {"open",posix_open}, {"_open",posix_open},
+@@ -726,7 +729,7 @@ static const RuntimeExport exports[]={
+     {"sceKernelLseek",sce_lseek}, {"lseek",posix_lseek},
+     {"sceKernelFstat",sce_fstat}, {"fstat",posix_fstat},
+     {"sceKernelStat",sce_stat}, {"stat",posix_stat},
+-    {"sceKernelGetdirentries",sce_getdents}, {"getdirentries",posix_getdents},
++    {"sceKernelGetdirentries",sce_getdents}, {"getdirentries",posix_getdents}, {"sceKernelGetdents",sce_getdents_3},
+     {"sceKernelRename",sce_rename}, {"rename",posix_rename},
+     {"sceKernelFtruncate",sce_ftruncate}, {"ftruncate",posix_ftruncate},
+     {"sceKernelTruncate",sce_truncate}, {"truncate",posix_truncate},
+@@ -735,6 +738,7 @@ static const RuntimeExport exports[]={
+     {"sceKernelMkdir",sce_mkdir}, {"mkdir",posix_mkdir},
+     {"sceKernelRmdir",sce_rmdir}, {"rmdir",posix_rmdir},
+     {"sceKernelUnlink",sce_unlink}, {"unlink",posix_unlink},
++    {"sceKernelChmod",sce_chmod}, {"sceKernelUtimes",sce_utimes},
+ };
+ uintptr_t runtime_file_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+ /* Host-side helpers for other modules (e.g. SaveData, Fios). */
+diff --git a/src/runtime_kernel.c b/src/runtime_kernel.c
+index ba6d645..cfa7b6b 100644
+--- a/src/runtime_kernel.c
++++ b/src/runtime_kernel.c
+@@ -145,6 +145,29 @@ static ABI int32_t kernel_gettimeofday(GuestTimeval *tv) {
+     return posix_gettimeofday(tv,NULL);
+ }
+ static ABI int64_t posix_time(int64_t *out) { int64_t t=(int64_t)time(NULL); if (out) *out=t; return t; }
++typedef struct { int64_t t; int32_t west_sec, dst_sec; } GuestTimesec;
++static ABI int32_t kernel_convert_utc_to_localtime(int64_t utc,int64_t *local_time,GuestTimesec *st,uint64_t *dst_sec) {
++    time_t t=(time_t)utc; struct tm tm_val;
++    if (!localtime_r(&t,&tm_val)) return ERR(22);
++    int32_t dst=tm_val.tm_isdst>0 ? 3600 : 0;
++    int32_t west=(int32_t)tm_val.tm_gmtoff-dst;
++    if (local_time) *local_time=utc+(int64_t)tm_val.tm_gmtoff;
++    if (st) { st->t=utc; st->west_sec=west; st->dst_sec=dst; }
++    if (dst_sec) *dst_sec=(uint64_t)dst;
++    return 0;
++}
++static ABI int32_t kernel_convert_localtime_to_utc(int64_t local,int64_t param2,int64_t *seconds,GuestTimezone *tz,int32_t *dst_seconds) {
++    (void)param2;
++    if (!tz) return ERR(22);
++    time_t t=(time_t)local; struct tm tm_val;
++    if (!localtime_r(&t,&tm_val)) return ERR(22);
++    int32_t dst=tm_val.tm_isdst>0 ? 60 : 0;
++    tz->minuteswest=(int32_t)(-tm_val.tm_gmtoff/60)+dst;
++    tz->dsttime=dst;
++    if (seconds) *seconds=local-(int64_t)tm_val.tm_gmtoff;
++    if (dst_seconds) *dst_seconds=dst*60;
++    return 0;
++}
+ 
+ /* ---- process ---- */
+ static ABI int32_t get_pagesize(void) { return PAGE; }
+@@ -303,16 +326,42 @@ static ABI int32_t posix_key_create(uint32_t *k,KeyDestructor d) { int32_t r=key
+ static ABI int32_t posix_key_delete(uint32_t k) { int32_t r=key_delete(k); return r ? r&0xffff : 0; }
+ static ABI int32_t posix_key_set(uint32_t k,void *v) { int32_t r=key_set(k,v); return r ? r&0xffff : 0; }
+ 
++/* This runtime exposes a PS4 guest, not a PS5 (Prospero) guest. */
++static ABI int32_t kernel_is_prospero(void) { return 0; }
++/* Retail guest execution uses the normal libc allocator. */
++static ABI void *sanitizer_replacement(void) { return NULL; }
++static ABI int32_t sanitizer_enabled(void) { return 0; }
++/* SDK 9 requests a 32-byte heap trace record; tracing is disabled in this runtime. */
++static ABI int32_t heap_trace_info(void *record) {
++    if (!record || *(const uint64_t *)record!=32) return (int32_t)UINT32_C(0x80020016);
++    static uint64_t trace_state, trace_heap;
++    memset((unsigned char *)record+12,0,20);
++    /* The SDK writes these two heap bookkeeping slots even without tracing. */
++    uint64_t *words=record;
++    words[2]=(uintptr_t)&trace_state;
++    words[3]=(uintptr_t)&trace_heap;
++    return 0;
++}
++
+ static const RuntimeExport exports[]={
++    {"sceKernelIsProspero",kernel_is_prospero},
++    {"sceKernelIsNeoMode",kernel_is_prospero},
++    {"sceKernelGetSanitizerMallocReplaceExternal",sanitizer_replacement},
++    {"sceKernelGetSanitizerNewReplaceExternal",sanitizer_replacement},
++    {"sceKernelIsAddressSanitizerEnabled",sanitizer_enabled},
++    {"sceLibcHeapGetTraceInfo",heap_trace_info},
+     {"sceKernelClockGettime",kernel_clock_gettime}, {"clock_gettime",posix_clock_gettime},
+     {"clock_getres",posix_clock_getres},
+     {"sceKernelGetProcessTime",process_time}, {"sceKernelGetProcessTimeCounter",process_time_counter},
+     {"sceKernelGetProcessTimeCounterFrequency",process_time_frequency},
+     {"sceKernelReadTsc",read_tsc}, {"sceKernelGetTscFrequency",tsc_frequency},
+-    {"sceKernelUsleep",kernel_usleep}, {"usleep",posix_usleep}, {"sleep",posix_sleep},
+-    {"nanosleep",posix_nanosleep}, {"sceKernelNanosleep",kernel_nanosleep},
++    {"sceKernelUsleep",kernel_usleep}, {"usleep",posix_usleep}, {"sleep",posix_sleep}, {"sceKernelSleep",posix_sleep},
++    {"nanosleep",posix_nanosleep}, {"_nanosleep",posix_nanosleep}, {"sceKernelNanosleep",kernel_nanosleep},
++    {"sceKernelGetCpumode",sanitizer_enabled},
+     {"sceKernelGettimezone",kernel_gettimezone}, {"gettimeofday",posix_gettimeofday},
+     {"sceKernelGettimeofday",kernel_gettimeofday},
++    {"sceKernelConvertUtcToLocaltime",kernel_convert_utc_to_localtime},
++    {"sceKernelConvertLocaltimeToUtc",kernel_convert_localtime_to_utc},
+     {"time",posix_time},
+     {"getpagesize",get_pagesize}, {"getpid",get_pid}, {"sched_yield",yield},
+     {"_exit",hard_exit},
+diff --git a/src/runtime_memory.c b/src/runtime_memory.c
+index b4e48d0..8a5112f 100644
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -664,6 +664,14 @@ static ABI int32_t kernel_mprotect(const void *address, uint64_t size, int prot)
+     flush_hooks();
+     return result;
+ }
++static ABI int32_t kernel_mlock(const void *address, uint64_t size) { (void)address; (void)size; return 0; }
++static ABI int32_t kernel_mtypeprotect(const void *address, uint64_t size, int mtype, int prot) {
++    write_lock();
++    int32_t result=protect_locked((uintptr_t)address,size,prot,mtype);
++    write_unlock();
++    flush_hooks();
++    return result;
++}
+ static ABI int32_t query_protection(void *address, void **start, void **end, uint32_t *prot) {
+     read_lock();
+     size_t i=vma_index((uintptr_t)address);
+@@ -738,18 +746,18 @@ static const RuntimeExport exports[]={
+     {"sceKernelReleaseDirectMemory",direct_release}, {"sceKernelMunmap",direct_unmap}, {"munmap",direct_unmap},
+     {"sceKernelMapFlexibleMemory",map_flexible}, {"sceKernelMapNamedFlexibleMemory",map_flexible_named},
+     {"sceKernelReleaseFlexibleMemory",release_flexible}, {"sceKernelReserveVirtualRange",reserve_range},
+-    {"sceKernelMprotect",kernel_mprotect}, {"sceKernelQueryMemoryProtection",query_protection},
++    {"sceKernelMprotect",kernel_mprotect}, {"sceKernelMtypeprotect",kernel_mtypeprotect}, {"sceKernelMlock",kernel_mlock}, {"sceKernelQueryMemoryProtection",query_protection},
+     {"sceKernelVirtualQuery",virtual_query}, {"sceKernelGetDirectMemoryType",direct_memory_type},
+     {"sceKernelBatchMap",batch_map}, {"sceKernelBatchMap2",batch_map2},
+     {"mmap",posix_mmap},
+ };
+ uintptr_t runtime_memory_resolve(const char *name) {
+     /* Direct-memory NIDs are exercised by test_runtime.c before names are loaded. */
+-    if (!strcmp(name, "pO96TwzOm5E#p#J")) return (uintptr_t)direct_size;
+-    if (!strcmp(name, "rTXw65xmLIA#p#J")) return (uintptr_t)direct_allocate;
+-    if (!strcmp(name, "L-Q3LEjIbgA#p#J")) return (uintptr_t)direct_map;
+-    if (!strcmp(name, "MBuItvba6z8#p#J")) return (uintptr_t)direct_release;
+-    if (!strcmp(name, "cQke9UuBQOk#p#J")) return (uintptr_t)direct_unmap;
++    if (!strcmp(name, "pO96TwzOm5E#p#J") || !strcmp(name, "pO96TwzOm5E#5#5")) return (uintptr_t)direct_size;
++    if (!strcmp(name, "rTXw65xmLIA#p#J") || !strcmp(name, "rTXw65xmLIA#5#5")) return (uintptr_t)direct_allocate;
++    if (!strcmp(name, "L-Q3LEjIbgA#p#J") || !strcmp(name, "L-Q3LEjIbgA#5#5")) return (uintptr_t)direct_map;
++    if (!strcmp(name, "MBuItvba6z8#p#J") || !strcmp(name, "MBuItvba6z8#5#5")) return (uintptr_t)direct_release;
++    if (!strcmp(name, "cQke9UuBQOk#p#J") || !strcmp(name, "cQke9UuBQOk#5#5")) return (uintptr_t)direct_unmap;
+     return RUNTIME_LOOKUP(exports,name);
+ }
+ /* Host-owned memory the guest can see (image, stacks, trampolines) lives in
+diff --git a/src/runtime_mutex.c b/src/runtime_mutex.c
+index caa3f69..c916b19 100644
+--- a/src/runtime_mutex.c
++++ b/src/runtime_mutex.c
+@@ -8,7 +8,7 @@
+ #include <pthread.h>
+ #include <errno.h>
+ #include <time.h>
+-typedef struct { int type; } GuestAttr;
++typedef struct { int type, ceiling; } GuestAttr;
+ typedef struct { pthread_mutex_t native; } GuestMutex;
+ static size_t created, locks, unlocks;
+ static int32_t orbis_error(int e) {
+@@ -29,7 +29,7 @@ static ABI int32_t attr_init(GuestAttr **out) {
+     if (!out) return orbis_error(EINVAL);
+     GuestAttr *attr = malloc(sizeof(*attr));
+     if (!attr) return orbis_error(ENOMEM);
+-    attr->type = 1; *out = attr; return 0;
++    attr->type = 1; attr->ceiling = 0; *out = attr; return 0;
+ }
+ static ABI int32_t attr_type(GuestAttr **attr, int type) {
+     if (!attr || !*attr || type < 1 || type > 4) return orbis_error(EINVAL);
+@@ -40,6 +40,11 @@ static ABI int32_t attr_protocol(GuestAttr **attr, int protocol) {
+     if (!attr || !*attr || protocol < 0 || protocol > 2) return orbis_error(EINVAL);
+     return 0;
+ }
++/* Guest priority ceilings are recorded; the host scheduler is shared. */
++static ABI int32_t attr_ceiling(GuestAttr **attr, int priority) {
++    if (!attr || !*attr || priority<256 || priority>767) return orbis_error(EINVAL);
++    (*attr)->ceiling=priority; return 0;
++}
+ static ABI int32_t attr_destroy(GuestAttr **attr) {
+     if (!attr || !*attr) return orbis_error(EINVAL);
+     free(*attr); *attr = NULL; return 0;
+@@ -134,12 +139,27 @@ static ABI int32_t mutex_timedlock(GuestMutex **mutex, uint32_t usec) {
+  * like FreeBSD's default), sharing the host mutex behind GuestMutex. */
+ typedef struct { pthread_cond_t native; } GuestCond;
+ static size_t conds, waits, wakeups;
++static ABI int32_t condattr_init(void **out) {
++    if (!out) return orbis_error(EINVAL);
++    pthread_condattr_t *attr=malloc(sizeof(*attr));
++    if (!attr) return orbis_error(ENOMEM);
++    int e=pthread_condattr_init(attr);
++    if (e) { free(attr); return orbis_error(e); }
++    *out=attr; return 0;
++}
++static ABI int32_t condattr_destroy(void **attr) {
++    if (!attr || !*attr) return orbis_error(EINVAL);
++    int e=pthread_condattr_destroy(*attr);
++    if (e) return orbis_error(e);
++    free(*attr); *attr=NULL; return 0;
++}
+ static ABI int32_t cond_init(GuestCond **out, void **attr, const char *name) {
+-    (void)attr; (void)name;
++    (void)name;
++    if (attr && !*attr) return orbis_error(EINVAL);
+     if (!out) return orbis_error(EINVAL);
+     GuestCond *c = malloc(sizeof(*c));
+     if (!c) return orbis_error(ENOMEM);
+-    int e = pthread_cond_init(&c->native, NULL);
++    int e = pthread_cond_init(&c->native, attr ? *attr : NULL);
+     if (e) { free(c); return orbis_error(e); }
+     *out = c; ++conds; return 0;
+ }
+@@ -246,36 +266,39 @@ static ABI int32_t posix_cond_timedwait(GuestCond **c, GuestMutex **m, const Gue
+ static ABI int32_t posix_cond_signal(GuestCond **c) { return posix_result(cond_signal(c)); }
+ static ABI int32_t posix_cond_broadcast(GuestCond **c) { return posix_result(cond_broadcast(c)); }
+ uintptr_t runtime_mutex_resolve(const char *name) {
++    if (!strcmp(name,"532IaQguwMg#5#5")) return (uintptr_t)attr_ceiling;
++    if (!strcmp(name,"m5-2bsNfv7s#5#5")) return (uintptr_t)condattr_init;
++    if (!strcmp(name,"waPcxYiR3WA#5#5")) return (uintptr_t)condattr_destroy;
+     if (!strcmp(name,"0TyVk4MSLt0#I#J")) return (uintptr_t)posix_cond_init;
+     if (!strcmp(name,"RXXqi4CtF8w#I#J")) return (uintptr_t)posix_cond_destroy;
+-    if (!strcmp(name,"Op8TBGY5KHg#I#J")) return (uintptr_t)posix_cond_wait;
++    if (!strcmp(name,"Op8TBGY5KHg#I#J") || !strcmp(name,"Op8TBGY5KHg#5#5")) return (uintptr_t)posix_cond_wait;
+     if (!strcmp(name,"27bAgiJmOh0#I#J")) return (uintptr_t)posix_cond_timedwait;
+     if (!strcmp(name,"2MOy+rUfuhQ#I#J")) return (uintptr_t)posix_cond_signal;
+-    if (!strcmp(name,"mkx2fVhNMsg#I#J")) return (uintptr_t)posix_cond_broadcast;
+-    if (!strcmp(name,"2Tb92quprl0#p#J")) return (uintptr_t)cond_init;
+-    if (!strcmp(name,"g+PZd2hiacg#p#J")) return (uintptr_t)cond_destroy;
+-    if (!strcmp(name,"WKAXJ4XBPQ4#p#J")) return (uintptr_t)cond_wait;
+-    if (!strcmp(name,"BmMjYxmew1w#p#J")) return (uintptr_t)cond_timedwait;
+-    if (!strcmp(name,"kDh-NfxgMtE#p#J")) return (uintptr_t)cond_signal;
+-    if (!strcmp(name,"JGgj7Uvrl+A#p#J")) return (uintptr_t)cond_broadcast;
+-    if (!strcmp(name,"IafI2PxcPnQ#p#J")) return (uintptr_t)mutex_timedlock;
++    if (!strcmp(name,"mkx2fVhNMsg#I#J") || !strcmp(name,"mkx2fVhNMsg#5#5")) return (uintptr_t)posix_cond_broadcast;
++    if (!strcmp(name,"2Tb92quprl0#p#J") || !strcmp(name,"2Tb92quprl0#5#5")) return (uintptr_t)cond_init;
++    if (!strcmp(name,"g+PZd2hiacg#p#J") || !strcmp(name,"g+PZd2hiacg#5#5")) return (uintptr_t)cond_destroy;
++    if (!strcmp(name,"WKAXJ4XBPQ4#p#J") || !strcmp(name,"WKAXJ4XBPQ4#5#5")) return (uintptr_t)cond_wait;
++    if (!strcmp(name,"BmMjYxmew1w#p#J") || !strcmp(name,"BmMjYxmew1w#5#5")) return (uintptr_t)cond_timedwait;
++    if (!strcmp(name,"kDh-NfxgMtE#p#J") || !strcmp(name,"kDh-NfxgMtE#5#5")) return (uintptr_t)cond_signal;
++    if (!strcmp(name,"JGgj7Uvrl+A#p#J") || !strcmp(name,"JGgj7Uvrl+A#5#5")) return (uintptr_t)cond_broadcast;
++    if (!strcmp(name,"IafI2PxcPnQ#p#J") || !strcmp(name,"IafI2PxcPnQ#5#5")) return (uintptr_t)mutex_timedlock;
+     if (!strcmp(name,"dQHWEsJtoE4#I#J")) return (uintptr_t)posix_attr_init;
+     if (!strcmp(name,"mDmgMOGVUqg#I#J")) return (uintptr_t)posix_attr_type;
+     if (!strcmp(name,"HF7lK46xzjY#I#J")) return (uintptr_t)posix_attr_destroy;
+     if (!strcmp(name,"ttHNfU+qDBU#I#J")) return (uintptr_t)posix_mutex_init;
+     if (!strcmp(name,"ltCfaGr2JGE#I#J")) return (uintptr_t)posix_mutex_destroy;
+-    if (!strcmp(name,"7H0iTOciTLo#I#J")) return (uintptr_t)posix_mutex_lock;
++    if (!strcmp(name,"7H0iTOciTLo#I#J") || !strcmp(name,"7H0iTOciTLo#5#5")) return (uintptr_t)posix_mutex_lock;
+     if (!strcmp(name,"K-jXhbt2gn4#I#J")) return (uintptr_t)posix_mutex_trylock;
+-    if (!strcmp(name,"2Z+PpY6CaJg#I#J")) return (uintptr_t)posix_mutex_unlock;
+-    if (!strcmp(name, "F8bUHwAG284#p#J")) return (uintptr_t)attr_init;
+-    if (!strcmp(name, "iMp8QpE+XO4#p#J")) return (uintptr_t)attr_type;
+-    if (!strcmp(name, "smWEktiyyG0#p#J")) return (uintptr_t)attr_destroy;
+-    if (!strcmp(name, "1FGvU0i9saQ#p#J")) return (uintptr_t)attr_protocol;
+-    if (!strcmp(name, "cmo1RIYva9o#p#J")) return (uintptr_t)mutex_init;
+-    if (!strcmp(name, "9UK1vLZQft4#p#J")) return (uintptr_t)mutex_lock;
+-    if (!strcmp(name, "upoVrzMHFeE#p#J")) return (uintptr_t)mutex_trylock;
+-    if (!strcmp(name, "tn3VlD0hG60#p#J")) return (uintptr_t)mutex_unlock;
+-    if (!strcmp(name, "2Of0f+3mhhE#p#J")) return (uintptr_t)mutex_destroy;
++    if (!strcmp(name,"2Z+PpY6CaJg#I#J") || !strcmp(name,"2Z+PpY6CaJg#5#5")) return (uintptr_t)posix_mutex_unlock;
++    if (!strcmp(name, "F8bUHwAG284#p#J") || !strcmp(name, "F8bUHwAG284#5#5")) return (uintptr_t)attr_init;
++    if (!strcmp(name, "iMp8QpE+XO4#p#J") || !strcmp(name, "iMp8QpE+XO4#5#5")) return (uintptr_t)attr_type;
++    if (!strcmp(name, "smWEktiyyG0#p#J") || !strcmp(name, "smWEktiyyG0#5#5")) return (uintptr_t)attr_destroy;
++    if (!strcmp(name, "1FGvU0i9saQ#p#J") || !strcmp(name, "1FGvU0i9saQ#5#5")) return (uintptr_t)attr_protocol;
++    if (!strcmp(name, "cmo1RIYva9o#p#J") || !strcmp(name, "cmo1RIYva9o#5#5")) return (uintptr_t)mutex_init;
++    if (!strcmp(name, "9UK1vLZQft4#p#J") || !strcmp(name, "9UK1vLZQft4#5#5")) return (uintptr_t)mutex_lock;
++    if (!strcmp(name, "upoVrzMHFeE#p#J") || !strcmp(name, "upoVrzMHFeE#5#5")) return (uintptr_t)mutex_trylock;
++    if (!strcmp(name, "tn3VlD0hG60#p#J") || !strcmp(name, "tn3VlD0hG60#5#5")) return (uintptr_t)mutex_unlock;
++    if (!strcmp(name, "2Of0f+3mhhE#p#J") || !strcmp(name, "2Of0f+3mhhE#5#5")) return (uintptr_t)mutex_destroy;
+     return 0;
+ }
+ void runtime_mutex_report(void) {
+@@ -292,16 +315,16 @@ static ABI int32_t posix_cond_broadcast(GuestCond **c) { return posix_result(con
+ uintptr_t runtime_mutex_resolve(const char *name) {
+     if (!strcmp(name,"0TyVk4MSLt0#I#J")) return (uintptr_t)posix_cond_init;
+     if (!strcmp(name,"RXXqi4CtF8w#I#J")) return (uintptr_t)posix_cond_destroy;
+-    if (!strcmp(name,"Op8TBGY5KHg#I#J")) return (uintptr_t)posix_cond_wait;
++    if (!strcmp(name,"Op8TBGY5KHg#I#J") || !strcmp(name,"Op8TBGY5KHg#5#5")) return (uintptr_t)posix_cond_wait;
+     if (!strcmp(name,"27bAgiJmOh0#I#J")) return (uintptr_t)posix_cond_timedwait;
+     if (!strcmp(name,"2MOy+rUfuhQ#I#J")) return (uintptr_t)posix_cond_signal;
+-    if (!strcmp(name,"mkx2fVhNMsg#I#J")) return (uintptr_t)posix_cond_broadcast;
+-    if (!strcmp(name,"2Tb92quprl0#p#J")) return (uintptr_t)cond_init;
+-    if (!strcmp(name,"g+PZd2hiacg#p#J")) return (uintptr_t)cond_destroy;
+-    if (!strcmp(name,"WKAXJ4XBPQ4#p#J")) return (uintptr_t)cond_wait;
+-    if (!strcmp(name,"BmMjYxmew1w#p#J")) return (uintptr_t)cond_timedwait;
+-    if (!strcmp(name,"kDh-NfxgMtE#p#J")) return (uintptr_t)cond_signal;
+-    if (!strcmp(name,"JGgj7Uvrl+A#p#J")) return (uintptr_t)cond_broadcast;
+-    if (!strcmp(name,"IafI2PxcPnQ#p#J")) return (uintptr_t)mutex_timedlock; (void)name; return 0; }
++    if (!strcmp(name,"mkx2fVhNMsg#I#J") || !strcmp(name,"mkx2fVhNMsg#5#5")) return (uintptr_t)posix_cond_broadcast;
++    if (!strcmp(name,"2Tb92quprl0#p#J") || !strcmp(name,"2Tb92quprl0#5#5")) return (uintptr_t)cond_init;
++    if (!strcmp(name,"g+PZd2hiacg#p#J") || !strcmp(name,"g+PZd2hiacg#5#5")) return (uintptr_t)cond_destroy;
++    if (!strcmp(name,"WKAXJ4XBPQ4#p#J") || !strcmp(name,"WKAXJ4XBPQ4#5#5")) return (uintptr_t)cond_wait;
++    if (!strcmp(name,"BmMjYxmew1w#p#J") || !strcmp(name,"BmMjYxmew1w#5#5")) return (uintptr_t)cond_timedwait;
++    if (!strcmp(name,"kDh-NfxgMtE#p#J") || !strcmp(name,"kDh-NfxgMtE#5#5")) return (uintptr_t)cond_signal;
++    if (!strcmp(name,"JGgj7Uvrl+A#p#J") || !strcmp(name,"JGgj7Uvrl+A#5#5")) return (uintptr_t)cond_broadcast;
++    if (!strcmp(name,"IafI2PxcPnQ#p#J") || !strcmp(name,"IafI2PxcPnQ#5#5")) return (uintptr_t)mutex_timedlock; (void)name; return 0; }
+ void runtime_mutex_report(void) { puts("Runtime: Windows mutex backend not implemented"); }
+ #endif
+diff --git a/src/runtime_net.c b/src/runtime_net.c
+index 987f2ea..c11d78d 100644
+--- a/src/runtime_net.c
++++ b/src/runtime_net.c
+@@ -22,6 +22,7 @@ void runtime_net_configure(const char *app0, const char *serial, const char *tit
+ }
+ 
+ int runtime_net_enabled(void) {
++    if (!strcmp(game_serial,"CUSA29578")) return 0;
+     static int enabled=-1;
+     if (enabled<0) { const char *v=getenv("BB_ONLINE"); enabled=v && v[0]=='1'; }
+     return enabled;
+diff --git a/src/runtime_rwlock.c b/src/runtime_rwlock.c
+index bfa3562..2d39d9a 100644
+--- a/src/runtime_rwlock.c
++++ b/src/runtime_rwlock.c
+@@ -115,6 +115,9 @@ static ABI int32_t rw_tryread(Rwlock **r) { return acquire(r,TRY_READ,NULL); }
+ static ABI int32_t rw_trywrite(Rwlock **r) { return acquire(r,TRY_WRITE,NULL); }
+ static ABI int32_t rw_timedread(Rwlock **r,const GuestTime *t) { return acquire(r,TIMED_READ,t); }
+ static ABI int32_t rw_timedwrite(Rwlock **r,const GuestTime *t) { return acquire(r,TIMED_WRITE,t); }
++static int32_t posix_err(int32_t r) { return r ? (r & 0xffff) : 0; }
++static ABI int32_t posix_rw_read(Rwlock **r) { return posix_err(rw_read(r)); }
++static ABI int32_t posix_rw_write(Rwlock **r) { return posix_err(rw_write(r)); }
+ static ABI int32_t rw_unlock(Rwlock **handle) {
+     if (!handle) return error(EINVAL);
+     pthread_mutex_lock(&registry_lock);
+@@ -128,6 +131,7 @@ static ABI int32_t rw_unlock(Rwlock **handle) {
+     prune_locked(r,h);
+     pthread_mutex_unlock(&registry_lock); return error(e);
+ }
++static ABI int32_t posix_rw_unlock(Rwlock **handle) { return posix_err(rw_unlock(handle)); }
+ static ABI int32_t rw_destroy(Rwlock **handle) {
+     if (!handle) return error(EINVAL);
+     pthread_mutex_lock(&registry_lock);
+@@ -144,15 +148,18 @@ static ABI int32_t rw_destroy(Rwlock **handle) {
+     pthread_mutex_unlock(&registry_lock); return error(e);
+ }
+ uintptr_t runtime_rwlock_resolve(const char *name) {
+-    if (!strcmp(name,"6ULAa0fq4jA#p#J")) return (uintptr_t)rw_init;
+-    if (!strcmp(name,"BB+kb08Tl9A#p#J")) return (uintptr_t)rw_destroy;
+-    if (!strcmp(name,"Ox9i0c7L5w0#p#J")) return (uintptr_t)rw_read;
+-    if (!strcmp(name,"mqdNorrB+gI#p#J")) return (uintptr_t)rw_write;
+-    if (!strcmp(name,"XD3mDeybCnk#p#J")) return (uintptr_t)rw_tryread;
+-    if (!strcmp(name,"bIHoZCTomsI#p#J")) return (uintptr_t)rw_trywrite;
+-    if (!strcmp(name,"+L98PIbGttk#p#J")) return (uintptr_t)rw_unlock;
++    if (!strcmp(name,"6ULAa0fq4jA#p#J") || !strcmp(name,"6ULAa0fq4jA#5#5")) return (uintptr_t)rw_init;
++    if (!strcmp(name,"BB+kb08Tl9A#p#J") || !strcmp(name,"BB+kb08Tl9A#5#5")) return (uintptr_t)rw_destroy;
++    if (!strcmp(name,"Ox9i0c7L5w0#p#J") || !strcmp(name,"Ox9i0c7L5w0#5#5")) return (uintptr_t)rw_read;
++    if (!strcmp(name,"mqdNorrB+gI#p#J") || !strcmp(name,"mqdNorrB+gI#5#5")) return (uintptr_t)rw_write;
++    if (!strcmp(name,"XD3mDeybCnk#p#J") || !strcmp(name,"XD3mDeybCnk#5#5")) return (uintptr_t)rw_tryread;
++    if (!strcmp(name,"bIHoZCTomsI#p#J") || !strcmp(name,"bIHoZCTomsI#5#5")) return (uintptr_t)rw_trywrite;
++    if (!strcmp(name,"+L98PIbGttk#p#J") || !strcmp(name,"+L98PIbGttk#5#5")) return (uintptr_t)rw_unlock;
+     if (!strcmp(name,"iPtZRWICjrM#p#J")) return (uintptr_t)rw_timedread;
+     if (!strcmp(name,"adh--6nIqTk#p#J")) return (uintptr_t)rw_timedwrite;
++    if (!strcmp(name,"iGjsr1WAtI0#5#5") || !strcmp(name,"iGjsr1WAtI0#I#J")) return (uintptr_t)posix_rw_read;
++    if (!strcmp(name,"sIlRvQqsN2Y#5#5") || !strcmp(name,"sIlRvQqsN2Y#I#J")) return (uintptr_t)posix_rw_write;
++    if (!strcmp(name,"EgmLo6EWgso#5#5") || !strcmp(name,"EgmLo6EWgso#I#J")) return (uintptr_t)posix_rw_unlock;
+     return 0;
+ }
+ void runtime_rwlock_report(void) {
+diff --git a/src/runtime_savedata.c b/src/runtime_savedata.c
+index 7ea61f7..a9aea02 100644
+--- a/src/runtime_savedata.c
++++ b/src/runtime_savedata.c
+@@ -156,12 +156,14 @@ static int remove_entry(const char *path, const struct stat *st, int flag, struc
+     (void)st; (void)flag; (void)ftw; return remove(path);
+ }
+ 
+-static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; return 0; }
++static int svc_trace(void) { static int v=-1; if (v<0) { const char *e=getenv("BB_SVC_TRACE"); v=e && e[0]=='1'; } return v; }
++static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; if (svc_trace()) printf("SVC: sceSaveDataInitialize\n"); return 0; }
+ static ABI int32_t save_terminate(void) {
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     initialized=0; return 0;
+ }
+ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
++    if (svc_trace()) printf("SVC: sceSaveDataMount user=%d dir=%s mode=0x%x init=%d\n",user,dir?dir->data:"?",mode,initialized);
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     if (user<0) return ERR_INVALID_USER;
+     if (!dir || !result || !valid_name(dir->data,sizeof(dir->data))) return ERR_PARAMETER;
+@@ -283,6 +285,7 @@ static int compare(const void *a, const void *b) {
+     return sort_order ? -c : c;
+ }
+ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
++    if (svc_trace()) printf("SVC: sceSaveDataDirNameSearch init=%d user=%d dir=%s\n",initialized,cond?cond->user:0,(cond&&cond->dir)?cond->dir->data:"?");
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     if (!cond || !result) return ERR_PARAMETER;
+     char base[600];
+@@ -315,6 +318,7 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
+ }
+ /* SaveDataMemory: one fixed-size blob per user/title. */
+ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param) {
++    if (svc_trace()) printf("SVC: sceSaveDataSetupSaveDataMemory init=%d size=%llu\n",initialized,(unsigned long long)size);
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     if (!size) return ERR_PARAMETER;
+     char base[600], dir[640];
+@@ -339,6 +343,7 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
+     return r;
+ }
+ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write) {
++    if (svc_trace()) printf("SVC: sceSaveDataMemoryIO write=%d init=%d size=%llu\n",write,initialized,(unsigned long long)size);
+     if (!initialized) return ERR_NOT_INITIALIZED;
+     if (!buffer || offset<0) return ERR_PARAMETER;
+     pthread_mutex_lock(&lock);
+@@ -357,11 +362,50 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
+ }
+ static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
+ static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,1); }
++static ABI int32_t save_get_param(const MountPoint *point, uint32_t type, void *buffer, uint64_t size, uint64_t *got) {
++    if (!initialized) return ERR_NOT_INITIALIZED;
++    if (!buffer) return ERR_PARAMETER;
++    pthread_mutex_lock(&lock);
++    int slot=slot_of(point);
++    if (slot<0) { pthread_mutex_unlock(&lock); return ERR_NOT_MOUNTED; }
++    Param p; read_param(slots[slot].meta,&p);
++    pthread_mutex_unlock(&lock);
++    const void *src=NULL; uint64_t len=0;
++    switch (type) {
++    case 0: src=&p; len=sizeof(p); break;
++    case 1: src=p.title; len=strlen(p.title)+1; break;
++    case 2: src=p.subtitle; len=strlen(p.subtitle)+1; break;
++    case 3: src=p.detail; len=strlen(p.detail)+1; break;
++    case 4: src=&p.user_param; len=4; break;
++    default: return ERR_PARAMETER;
++    }
++    if (size<len) return ERR_PARAMETER;
++    memcpy(buffer,src,len);
++    if (got) *got=len;
++    return 0;
++}
++static ABI int32_t save_mount_info(const MountPoint *point, uint64_t *info) {
++    if (!initialized) return ERR_NOT_INITIALIZED;
++    if (!info) return ERR_PARAMETER;
++    pthread_mutex_lock(&lock);
++    int slot=slot_of(point);
++    pthread_mutex_unlock(&lock);
++    if (slot<0) return ERR_NOT_MOUNTED;
++    info[0]=32768; info[1]=16384;
++    return 0;
++}
++static ABI int32_t save_check_backup(const void *b) { (void)b; if (svc_trace()) printf("SVC: sceSaveDataCheckBackupData\n"); return initialized ? ERR_NOT_FOUND : ERR_NOT_INITIALIZED; }
++static ABI int32_t save_restore_backup(const void *b) { (void)b; if (svc_trace()) printf("SVC: sceSaveDataRestoreBackupData\n"); return initialized ? ERR_NOT_FOUND : ERR_NOT_INITIALIZED; }
++static ABI int32_t save_transfer_mount(const void *m, void *r) { (void)m; (void)r; if (svc_trace()) printf("SVC: sceSaveDataTransferringMount\n"); return initialized ? ERR_NOT_FOUND : ERR_NOT_INITIALIZED; }
++static ABI int32_t save_umount_backup(const MountPoint *point) { return save_umount(point); }
+ 
+ static const RuntimeExport exports[]={
+     {"sceSaveDataInitialize",save_initialize}, {"sceSaveDataInitialize2",save_initialize},
+     {"sceSaveDataInitialize3",save_initialize}, {"sceSaveDataTerminate",save_terminate},
+     {"sceSaveDataMount",save_mount}, {"sceSaveDataMount2",save_mount2}, {"sceSaveDataUmount",save_umount},
++    {"sceSaveDataUmountWithBackup",save_umount_backup}, {"sceSaveDataTransferringMount",save_transfer_mount},
++    {"sceSaveDataCheckBackupData",save_check_backup}, {"sceSaveDataRestoreBackupData",save_restore_backup},
++    {"sceSaveDataGetParam",save_get_param}, {"sceSaveDataGetMountInfo",save_mount_info},
+     {"sceSaveDataSetParam",save_set_param}, {"sceSaveDataSaveIcon",save_icon}, {"sceSaveDataDelete",save_delete},
+     {"sceSaveDataDirNameSearch",save_search},
+     {"sceSaveDataSetupSaveDataMemory",memory_setup}, {"sceSaveDataGetSaveDataMemory",memory_get},
+diff --git a/src/runtime_sema.c b/src/runtime_sema.c
+index 345aa89..fa8ea5d 100644
+--- a/src/runtime_sema.c
++++ b/src/runtime_sema.c
+@@ -165,12 +165,12 @@ unsigned runtime_sema_waiters(uint32_t id) {
+     return n;
+ }
+ uintptr_t runtime_sema_resolve(const char *name) {
+-    if (!strcmp(name,"188x57JYp0g#p#J")) return (uintptr_t)sem_create;
+-    if (!strcmp(name,"Zxa0VhQVTsk#p#J")) return (uintptr_t)sem_wait;
+-    if (!strcmp(name,"4czppHBiriw#p#J")) return (uintptr_t)sem_signal;
++    if (!strcmp(name,"188x57JYp0g#p#J") || !strcmp(name,"188x57JYp0g#5#5")) return (uintptr_t)sem_create;
++    if (!strcmp(name,"Zxa0VhQVTsk#p#J") || !strcmp(name,"Zxa0VhQVTsk#5#5")) return (uintptr_t)sem_wait;
++    if (!strcmp(name,"4czppHBiriw#p#J") || !strcmp(name,"4czppHBiriw#5#5")) return (uintptr_t)sem_signal;
+     if (!strcmp(name,"12wOHk8ywb0#p#J")) return (uintptr_t)sem_poll;
+     if (!strcmp(name,"4DM06U2BNEY#p#J")) return (uintptr_t)sem_cancel;
+-    if (!strcmp(name,"R1Jvn8bSCW8#p#J")) return (uintptr_t)sem_delete;
++    if (!strcmp(name,"R1Jvn8bSCW8#p#J") || !strcmp(name,"R1Jvn8bSCW8#5#5")) return (uintptr_t)sem_delete;
+     return 0;
+ }
+ void runtime_sema_report(void) {
+diff --git a/src/runtime_services.c b/src/runtime_services.c
+index ba8e56e..a8c19e4 100644
+--- a/src/runtime_services.c
++++ b/src/runtime_services.c
+@@ -43,15 +43,18 @@ static int new_id(void) { pthread_mutex_lock(&lock); int id=next_id++; pthread_m
+ static void note(const char *what) { printf("Runtime: %s\n",what); }
+ 
+ /* ---- UserService ---- */
++static int svc_trace(void) { static int v=-1; if (v<0) { const char *e=getenv("BB_SVC_TRACE"); v=e && e[0]=='1'; } return v; }
+ static int login_event_pending=1;
+ static ABI int32_t user_initialize(const void *params) { (void)params; note("UserService initialized (user 1 logged in)"); return 0; }
+ static ABI int32_t user_terminate(void) { return 0; }
+ static ABI int32_t user_initial(int32_t *id) { if (!id) return USER_INVALID_ARGUMENT; *id=USER_ID; return 0; }
+ static ABI int32_t user_list(int32_t *ids) {
++    if (svc_trace()) { static int n; if (n<5) { ++n; printf("SVC: sceUserServiceGetLoginUserIdList\n"); } }
+     if (!ids) return USER_INVALID_ARGUMENT;
+     ids[0]=USER_ID; ids[1]=ids[2]=ids[3]=-1; return 0;
+ }
+ static ABI int32_t user_name(int32_t id,char *name,uint64_t size) {
++    if (svc_trace()) { static int n; if (n<5) { ++n; printf("SVC: sceUserServiceGetUserName(%d)\n",id); } }
+     if (id!=USER_ID || !name) return USER_INVALID_ARGUMENT;
+     const char *value=getenv("BB_USER_NAME") ? getenv("BB_USER_NAME") : "Hunter";
+     if (strlen(value)+1>size) return (int32_t)0x8096000a; /* BUFFER_TOO_SHORT */
+@@ -62,6 +65,7 @@ static ABI int32_t user_event(int32_t *event) {
+     pthread_mutex_lock(&lock);
+     int pending=login_event_pending; login_event_pending=0;
+     pthread_mutex_unlock(&lock);
++    if (svc_trace()) { static int n; if (n<10) { ++n; printf("SVC: sceUserServiceGetEvent pending=%d\n",pending); } }
+     if (!pending) return USER_NO_EVENT;
+     event[0]=0; event[1]=USER_ID; /* LOGIN */
+     return 0;
+@@ -84,12 +88,13 @@ static ABI int32_t system_param(int32_t id,int32_t *value) {
+     return 0;
+ }
+ static ABI int32_t system_status(unsigned char *status) {
++    if (svc_trace()) { static int n; if (n<5) { ++n; printf("SVC: sceSystemServiceGetStatus\n"); } }
+     if (!status) return SYSTEM_PARAMETER;
+     memset(status,0,12); /* event_num=0, no overlay, foreground, normal CPU mode */
+     return 0;
+ }
+ static ABI int32_t system_event(void *event) { (void)event; return SYSTEM_NO_EVENT; }
+-static ABI int32_t hide_splash(void) { note("SystemService: splash screen hidden"); return 0; }
++static ABI int32_t hide_splash(void) { static int once; if (!once) { once=1; note("SystemService: splash screen hidden"); } return 0; }
+ static ABI int32_t launch_browser(void) { note("SystemService: web browser request ignored (offline)"); return 0; }
+ 
+ /* ---- NetCtl / Net / Http / Ssl: no network ---- */
+@@ -144,11 +149,15 @@ static ABI int32_t http_wait(void *handle,void *events,int32_t max,int64_t timeo
+ 
+ /* ---- NP (PSN): signed out ---- */
+ static ABI int32_t np_state(int32_t user,int32_t *state) {
++    if (svc_trace()) { static int n; if (n<10) { ++n; printf("SVC: sceNpGetState(%d)\n",user); } }
+     if (!state) return NP_INVALID_ARGUMENT;
+     (void)user; *state=1; /* SIGNED_OUT */
+     return 0;
+ }
+-static ABI int32_t np_signed_out(void) { return NP_SIGNED_OUT; }
++static ABI int32_t np_signed_out(void) {
++    if (svc_trace()) { static int n; if (n<20) { ++n; printf("SVC: np_signed_out (%d)\n",n); } }
++    return NP_SIGNED_OUT;
++}
+ static ABI int32_t np_register(void *cb,void *arg) { (void)cb; (void)arg; return new_id(); }
+ static ABI void np_register_void(void *cb,void *arg) { (void)cb; (void)arg; }
+ static ABI int32_t np_request(const void *param) { (void)param; return new_id(); }
+@@ -173,9 +182,12 @@ static ABI int32_t voice_info(uint32_t port,uint32_t *info) {
+ /* ---- Common dialogs: nothing is displayed; an opened dialog finishes. ---- */
+ typedef struct { const char *name; int initialized, status; } Dialog;
+ static Dialog dialogs[]={{"CommonDialog",0,0},{"MsgDialog",0,0},{"SaveDataDialog",0,0},
+-                         {"NpProfileDialog",0,0},{"NpCommerceDialog",0,0},{"ImeDialog",0,0}};
+-static ABI int32_t common_init(void) { return 0; }
++                         {"NpProfileDialog",0,0},{"NpCommerceDialog",0,0},{"ImeDialog",0,0},
++                         {"ErrorDialog",0,0},{"WebBrowserDialog",0,0},{"InvitationDialog",0,0},
++                         {"PlayerInvitationDialog",0,0}};
++static ABI int32_t common_init(void) { if (svc_trace()) printf("SVC: sceCommonDialogInitialize\n"); return 0; }
+ static int32_t dialog_init(int i) {
++    if (svc_trace()) printf("SVC: %sInit\n",dialogs[i].name);
+     if (dialogs[i].initialized) return (int32_t)0x80B80004;
+     dialogs[i].initialized=1; dialogs[i].status=1; return 0;
+ }
+@@ -184,7 +196,10 @@ static int32_t dialog_open(int i) {
+     printf("Runtime: %s opened; completed immediately (no dialog UI yet)\n",dialogs[i].name);
+     dialogs[i].status=3; return 0;
+ }
+-static int32_t dialog_status(int i) { return dialogs[i].status; }
++static int32_t dialog_status(int i) {
++    if (svc_trace()) { static int n; if (n<40) { ++n; printf("SVC: %sStatus -> %d\n",dialogs[i].name,dialogs[i].status); } }
++    return dialogs[i].status;
++}
+ static int32_t dialog_term(int i) {
+     if (!dialogs[i].initialized) return DIALOG_NOT_INITIALIZED;
+     dialogs[i].initialized=0; dialogs[i].status=0; return 0;
+@@ -195,7 +210,17 @@ static int32_t dialog_term(int i) {
+     static ABI int32_t tag##_status(void) { return dialog_status(i); } \
+     static ABI int32_t tag##_term(void) { return dialog_term(i); }
+ DIALOG(msg,1) DIALOG(save,2) DIALOG(profile,3) DIALOG(commerce,4)
+-static ABI int32_t profile_result(void *result) { if (result) memset(result,0,4); return 0; }
++DIALOG(err,6) DIALOG(web,7) DIALOG(inv,8) DIALOG(pinv,9)
++static ABI int32_t dialog_ready_true(void) { return 1; }
++static ABI int32_t profile_result(void *result) { if (result) memset(result,0,16); return 0; }
++static ABI int32_t user_color(int32_t user,uint32_t *color) { (void)user; if (!color) return USER_INVALID_ARGUMENT; *color=0; return 0; }
++static ABI int32_t np_reach_state(int32_t user,int32_t *state) { (void)user; if (!state) return NP_INVALID_ARGUMENT; *state=0; return 0; }
++static ABI int32_t trophy_unlock_state(int32_t ctx,int32_t handle,void *flags,uint32_t *count) {
++    (void)ctx; (void)handle;
++    if (flags) memset(flags,0,16);
++    if (count) *count=0;
++    return 0;
++}
+ /* ImeDialog: text typed on the keyboard into the game window (title bar shows it).
+  * OrbisImeDialogParam: user, type, languages(8), enter label, method, filter,
+  * option, max length, char16 buffer, position, alignment, placeholder, title. */
+@@ -373,10 +398,17 @@ static ABI int32_t playgo_locus(int32_t handle,const uint16_t *ids,uint32_t coun
+     return 0;
+ }
+ static ABI int32_t playgo_speed(int32_t handle,int32_t speed) { (void)speed; return handle==playgo_handle && handle ? 0 : PLAYGO_BAD_HANDLE; }
++static ABI int32_t playgo_progress(int32_t handle,const uint32_t *chunks,uint32_t count,uint64_t *out) {
++    (void)chunks; (void)count;
++    if (handle!=playgo_handle || !handle) return PLAYGO_BAD_HANDLE;
++    if (!out) return PLAYGO_BAD_POINTER;
++    out[0]=0x100000; out[1]=0x100000; return 0;
++}
+ 
+ /* ---- DiscMap: the game is fully installed, no disc bitmap exists ---- */
+ #define DISC_MAP_NO_BITMAP ((int32_t)0x81100004)
+ static ABI int32_t discmap_on_hdd(const char *path,int64_t offset,int64_t size,int32_t *result) {
++    if (svc_trace()) { static int n; if (n<5) { ++n; printf("SVC: discmap_on_hdd(%s)\n",path?path:"?"); } }
+     (void)path; (void)offset; (void)size; (void)result; return DISC_MAP_NO_BITMAP;
+ }
+ static ABI int32_t discmap_8a82(const char *path,int64_t offset,int64_t size,int32_t *flags,int32_t *r1,int32_t *r2) {
+@@ -395,7 +427,10 @@ static ABI int32_t mouse_close(int32_t handle) { (void)handle; return 0; }
+ static ABI int32_t audio_in_open(void) { return AUDIO_IN_NOT_OPENED; }
+ 
+ 
++/* The standalone runtime has no system screenshot overlay. Metadata calls are accepted. */
++static ABI int32_t screenshot_config(void) { return 0; }
+ static const RuntimeExport exports[]={
++    {"sceScreenShotSetParam",screenshot_config}, {"sceScreenShotSetOverlayImageWithOrigin",screenshot_config},
+     {"sceUserServiceInitialize",user_initialize}, {"sceUserServiceTerminate",user_terminate},
+     {"sceUserServiceGetInitialUser",user_initial}, {"sceUserServiceGetLoginUserIdList",user_list},
+     {"sceUserServiceGetUserName",user_name}, {"sceUserServiceGetEvent",user_event},
+@@ -488,23 +523,75 @@ static const RuntimeExport exports[]={
+     {"sceNpMatching2CreateContext",np_signed_out},
+     {"sceNpSignalingInitialize",ok_void}, {"sceNpSignalingTerminate",ok_void},
+     {"sceNpSignalingCreateContext",np_signed_out},
+-    {"sceCommonDialogInitialize",common_init},
++    {"sceCommonDialogInitialize",common_init}, {"sceCommonDialogIsUsed",ok_void},
++    {"sceGameLiveStreamingInitialize",ok_void}, {"sceGameLiveStreamingEnableLiveStreaming",ok_void},
++    {"sceGameLiveStreamingTerminate",ok_void}, {"sceVideoRecordingSetInfo",ok_void},
++    {"sceSystemServiceDisableMusicPlayer",ok_void}, {"sceSystemServiceReenableMusicPlayer",ok_void},
++    {"sceUserServiceGetUserColor",user_color},
++    {"sceRazorCpuPushMarker",ok_void}, {"sceRazorCpuPopMarker",ok_void},
++    {"sceNetShowNetstat",ok_void}, {"sceNetCtlGetResult",netctl_info},
+     {"sceMsgDialogInitialize",msg_init}, {"sceMsgDialogOpen",msg_open},
+     {"sceMsgDialogUpdateStatus",msg_status}, {"sceMsgDialogTerminate",msg_term},
++    {"sceMsgDialogClose",ok_void}, {"sceMsgDialogProgressBarSetValue",ok_void}, {"sceMsgDialogGetResult",profile_result},
+     {"sceSaveDataDialogInitialize",save_init}, {"sceSaveDataDialogOpen",save_open},
+     {"sceSaveDataDialogUpdateStatus",save_status}, {"sceSaveDataDialogTerminate",save_term},
++    {"sceSaveDataDialogClose",ok_void}, {"sceSaveDataDialogProgressBarSetValue",ok_void},
++    {"sceSaveDataDialogIsReadyToDisplay",dialog_ready_true}, {"sceSaveDataDialogGetResult",profile_result},
++    {"sceErrorDialogInitialize",err_init}, {"sceErrorDialogOpen",err_open},
++    {"sceErrorDialogUpdateStatus",err_status}, {"sceErrorDialogTerminate",err_term},
++    {"sceWebBrowserDialogInitialize",web_init}, {"sceWebBrowserDialogOpen",web_open},
++    {"sceWebBrowserDialogUpdateStatus",web_status}, {"sceWebBrowserDialogTerminate",web_term},
++    {"sceWebBrowserDialogClose",ok_void}, {"sceWebBrowserDialogGetResult",profile_result},
++    {"sceInvitationDialogInitialize",inv_init}, {"sceInvitationDialogOpenA",inv_open},
++    {"sceInvitationDialogUpdateStatus",inv_status}, {"sceInvitationDialogTerminate",inv_term},
++    {"scePlayerInvitationDialogInitialize",pinv_init}, {"scePlayerInvitationDialogOpen",pinv_open},
++    {"scePlayerInvitationDialogUpdateStatus",pinv_status}, {"scePlayerInvitationDialogTerminate",pinv_term},
+     {"sceNpProfileDialogInitialize",profile_init}, {"sceNpProfileDialogOpen",profile_open},
+     {"sceNpProfileDialogUpdateStatus",profile_status}, {"sceNpProfileDialogTerminate",profile_term},
+     {"sceNpProfileDialogGetResult",profile_result},
+     {"sceNpCommerceDialogInitialize",commerce_init}, {"sceNpCommerceDialogOpen",commerce_open},
+     {"sceNpCommerceDialogUpdateStatus",commerce_status}, {"sceNpCommerceDialogTerminate",commerce_term},
++    {"sceNpCommerceDialogGetResult",profile_result},
+     {"sceImeDialogInit",ime_init}, {"sceImeDialogGetStatus",ime_status}, {"sceImeDialogGetResult",ime_result},
+     {"sceImeDialogTerm",ime_term}, {"sceImeDialogAbort",ime_term},
++    {"sceImeKeyboardOpen",ok_void}, {"sceImeKeyboardClose",ok_void}, {"sceImeKeyboardGetInfo",ok_void},
++    {"sceImeKeyboardGetResourceId",ok_void}, {"sceImeKeyboardSetMode",ok_void}, {"sceImeUpdate",ok_void},
+     {"sceNpTrophyCreateContext",trophy_context}, {"sceNpTrophyCreateHandle",trophy_handle},
++    {"sceNpTrophyDestroyContext",ok_void}, {"sceNpTrophyDestroyHandle",ok_void}, {"sceNpTrophyAbortHandle",ok_void},
+     {"sceNpTrophyRegisterContext",trophy_register}, {"sceNpTrophyUnlockTrophy",trophy_unlock},
+     {"sceNpTrophyGetGameInfo",trophy_game_info}, {"sceNpTrophyGetTrophyInfo",trophy_info},
+-    {"scePlayGoInitialize",playgo_init}, {"scePlayGoOpen",playgo_open}, {"scePlayGoGetChunkId",playgo_chunk_ids},
++    {"sceNpTrophyGetTrophyUnlockState",trophy_unlock_state}, {"sceNpTrophyCaptureScreenshot",ok_void},
++    {"scePlayGoInitialize",playgo_init}, {"scePlayGoOpen",playgo_open}, {"scePlayGoClose",ok_void},
++    {"scePlayGoTerminate",ok_void}, {"scePlayGoGetChunkId",playgo_chunk_ids},
+     {"scePlayGoGetLocus",playgo_locus}, {"scePlayGoSetInstallSpeed",playgo_speed},
++    {"scePlayGoGetProgress",playgo_progress},
++    {"sceNpGetAccountCountryA",np_signed_out}, {"sceNpGetAccountIdA",np_signed_out},
++    {"sceNpCheckNpAvailabilityA",np_signed_out}, {"sceNpGetNpReachabilityState",np_reach_state},
++    {"sceNpRegisterNpReachabilityStateCallback",np_register}, {"sceNpUnregisterNpReachabilityStateCallback",ok_void},
++    {"sceNpSignalingGetLocalNetInfo",np_signed_out},
++    {"sceNpMatching2CreateContextA",np_signed_out}, {"sceNpMatching2CreateJoinRoomA",np_signed_out},
++    {"sceNpMatching2JoinRoomA",np_signed_out}, {"sceNpMatching2GetRoomDataExternalList",np_signed_out},
++    {"sceNpMatching2SignalingGetConnectionInfoA",np_signed_out}, {"sceNpMatching2RegisterRoomMessageCallback",np_register},
++    {"sceNpWebApiCreateContextA",np_signed_out}, {"sceNpWebApiSendRequest2",np_signed_out},
++    {"sceHttp2Init",lib_init_id}, {"sceHttp2Term",ok_void},
++    {"sceNpWebApi2Initialize",lib_init_id}, {"sceNpWebApi2Terminate",ok_void},
++    {"sceNpWebApi2CreateUserContext",np_signed_out}, {"sceNpWebApi2DeleteUserContext",ok_void},
++    {"sceNpWebApi2CreateRequest",np_signed_out}, {"sceNpWebApi2DeleteRequest",ok_void},
++    {"sceNpWebApi2AbortRequest",ok_void}, {"sceNpWebApi2AddHttpRequestHeader",ok_void},
++    {"sceNpWebApi2SendRequest",np_signed_out}, {"sceNpWebApi2ReadData",np_signed_out},
++    {"sceNpWebApi2GetHttpResponseHeaderValue",np_signed_out}, {"sceNpWebApi2GetHttpResponseHeaderValueLength",np_signed_out},
++    {"sceNpWebApi2PushEventCreateFilter",ok_void}, {"sceNpWebApi2PushEventDeleteFilter",ok_void},
++    {"sceNpWebApi2PushEventCreateHandle",ok_void}, {"sceNpWebApi2PushEventDeleteHandle",ok_void},
++    {"sceNpWebApi2PushEventCreatePushContext",np_signed_out}, {"sceNpWebApi2PushEventDeletePushContext",ok_void},
++    {"sceNpWebApi2PushEventRegisterCallback",np_register}, {"sceNpWebApi2PushEventRegisterPushContextCallback",np_register},
++    {"sceNpWebApi2PushEventStartPushContextCallback",ok_void}, {"sceNpWebApi2PushEventUnregisterPushContextCallback",ok_void},
++    {"sceNpSessionSignalingInitialize",ok_void}, {"sceNpSessionSignalingTerminate",ok_void},
++    {"sceNpSessionSignalingCreateContext2",np_signed_out}, {"sceNpSessionSignalingDestroyContext",ok_void},
++    {"sceNpSessionSignalingActivateUser",np_signed_out}, {"sceNpSessionSignalingDeactivate",ok_void},
++    {"sceNpSessionSignalingRequestPrepare",np_signed_out}, {"sceNpSessionSignalingGetConnectionInfo",np_signed_out},
++    {"sceNpSessionSignalingGetConnectionStatus",np_signed_out},
++    {"sceNpGameIntentInitialize",ok_void}, {"sceNpGameIntentTerminate",ok_void},
++    {"sceNpGameIntentReceiveIntent",np_signed_out}, {"sceNpGameIntentGetPropertyValueString",np_signed_out},
+     {"sceMouseInit",ok_void}, {"sceMouseOpen",mouse_open}, {"sceMouseRead",mouse_read}, {"sceMouseClose",mouse_close},
+     {"sceAudioInOpen",audio_in_open},
+     {"sceDiscMapIsRequestOnHDD",discmap_on_hdd}, {"sceDiscMap_8A828CAEE7EDD5E9",discmap_8a82},
+@@ -512,7 +599,9 @@ static const RuntimeExport exports[]={
+ };
+ uintptr_t runtime_services_resolve(const char *name) {
+     const uintptr_t online=runtime_net_resolve(name); /* BB_ONLINE=1: the online module first */
+-    return online ? online : RUNTIME_LOOKUP(exports,name);
++    if (online) return online;
++    const uintptr_t json=runtime_json_resolve(name);
++    return json ? json : RUNTIME_LOOKUP(exports,name);
+ }
+ #else
+ uintptr_t runtime_services_resolve(const char *name) { (void)name; return 0; }
+diff --git a/src/runtime_thread.c b/src/runtime_thread.c
+index cedc223..ceda2c9 100644
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -4,6 +4,7 @@
+  * keeps FS. Priorities/affinity are recorded, not enforced by a PS4 scheduler. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include <stdatomic.h>
+ #include "guest_cpu.h"
+ #include "gpu/bbgpu.h"
+ #include <stdio.h>
+@@ -30,6 +31,7 @@ typedef struct ThreadAttr {
+     uint32_t magic;
+     int detached, policy, prio, inherit;
+     uint64_t stack, guard, affinity;
++    void *stack_addr;
+     struct ThreadAttr *next;
+ } ThreadAttr;
+ typedef struct GuestThread {
+@@ -151,6 +153,12 @@ static ThreadAttr *find_attr(ThreadAttr **slot) {
+     return found;
+ }
+ 
++/* libc registers its thread cleanup routine during module initialization. */
++static _Atomic(uintptr_t) libc_thread_dtor, libc_atexit_count, libc_atexit_report;
++static ABI void set_thread_dtors(uintptr_t callback) { atomic_store(&libc_thread_dtor, callback); }
++static ABI void set_thread_atexit_count(uintptr_t callback) { atomic_store(&libc_atexit_count, callback); }
++static ABI void set_thread_atexit_report(uintptr_t callback) { atomic_store(&libc_atexit_report, callback); }
++
+ static ABI void *thread_self(void) { return runtime_thread_current(); }
+ static ABI int32_t *guest_error(void) { return &guest_errno; }
+ int32_t *runtime_errno(void) { return &guest_errno; }
+@@ -186,7 +194,12 @@ static ABI int32_t attr_get(void *thread,ThreadAttr **out) {
+ static ABI int32_t attr_set_stack(ThreadAttr **slot,uint64_t size) {
+     ThreadAttr *a=find_attr(slot);
+     if (!a || size<16384) return ERR(22);
+-    a->stack=size; return 0;
++    a->stack_addr=NULL; a->stack=size; return 0;
++}
++static ABI int32_t attr_set_stack_addr(ThreadAttr **slot,void *addr,uint64_t size) {
++    ThreadAttr *a=find_attr(slot);
++    if (!a || !addr || size<16384) return ERR(22);
++    a->stack_addr=addr; a->stack=size; return 0;
+ }
+ static ABI int32_t attr_get_stack(ThreadAttr **slot,uint64_t *size) {
+     ThreadAttr *a=find_attr(slot);
+@@ -239,6 +252,44 @@ static ABI int32_t attr_set_guard(ThreadAttr **slot,uint64_t size) {
+     a->guard=size; return 0;
+ }
+ 
++#ifndef GUEST_CPU_NATIVE
++/* The translated CPU uses a separate guest stack. Recycle these low mappings
++ * once the guest thread has finished executing, including detached threads. */
++typedef struct FreeGuestStack {
++    struct FreeGuestStack *next;
++    size_t size;
++} FreeGuestStack;
++static pthread_mutex_t stack_pool_lock=PTHREAD_MUTEX_INITIALIZER;
++static FreeGuestStack *free_guest_stacks;
++static void *acquire_guest_stack(size_t size) {
++    pthread_mutex_lock(&stack_pool_lock);
++    FreeGuestStack **slot=&free_guest_stacks;
++    while (*slot && (*slot)->size!=size) slot=&(*slot)->next;
++    FreeGuestStack *stack=*slot;
++    if (stack) *slot=stack->next;
++    pthread_mutex_unlock(&stack_pool_lock);
++    if (stack) {
++        memset(stack,0,sizeof(*stack));
++        return stack;
++    }
++    return runtime_low_map(size,PROT_READ|PROT_WRITE);
++}
++static void release_guest_stack(GuestThread *t) {
++    if (!t->guest_stack || t->attr.stack_addr) return;
++    FreeGuestStack *stack=(FreeGuestStack *)t->guest_stack;
++    /* Anonymous mappings can release physical pages while preserving the low address. */
++    if (madvise(stack,t->guest_stack_size,MADV_DONTNEED)!=0)
++        memset(stack,0,t->guest_stack_size);
++    stack->size=t->guest_stack_size;
++    pthread_mutex_lock(&stack_pool_lock);
++    stack->next=free_guest_stacks;
++    free_guest_stacks=stack;
++    pthread_mutex_unlock(&stack_pool_lock);
++    t->guest_stack=NULL;
++    t->guest_stack_size=0;
++}
++#endif
++
+ /* Linux thread names hold 15 characters; longer ones would be rejected. */
+ static void set_host_name(const char *name) {
+     char host[16]={0};
+@@ -259,8 +310,16 @@ static void *host_start(void *p) {
+         if (t->host_entry) t->result=t->entry(t->argument);
+         else t->result=(void *)(uintptr_t)guest_cpu_call((uintptr_t)t->entry,1,&argument);
+     } else guest_cpu_abandon();
++    const uintptr_t callback=atomic_load(&libc_thread_dtor);
++    if (callback) guest_cpu_call(callback,0,NULL);
+     runtime_thread_keys_cleanup();
+     guest_cpu_thread_end();
++#ifndef GUEST_CPU_NATIVE
++    release_guest_stack(t);
++#endif
++    free(t->tls_block);
++    t->tls_block=NULL; t->tcb=NULL;
++    printf("Runtime: guest thread '%s' exited (ret=%p)\n",t->name,t->result); fflush(stdout);
+     pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
+     return t->result;
+ }
+@@ -282,13 +341,23 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
+     if (host_entry) { if (host_stack<HOST_ENTRY_STACK) host_stack=HOST_ENTRY_STACK; if (stack<DEFAULT_STACK) stack=DEFAULT_STACK; }
+     /* Stacks below 1 TiB as on PS4; guest code may pack stack addresses. */
+     size_t stack_bytes=(size_t)host_stack+STACK_MARGIN;
++#ifdef GUEST_CPU_NATIVE
+     void *stack_memory=runtime_low_map(stack_bytes,PROT_READ|PROT_WRITE);
+     if (stack_memory) pthread_attr_setstack(&host,stack_memory,stack_bytes);
+     else pthread_attr_setstacksize(&host,stack_bytes);
++#else
++    /* The host pthread stack has normal pthread lifetime on translated CPUs. */
++    pthread_attr_setstacksize(&host,stack_bytes);
++#endif
+ #ifndef GUEST_CPU_NATIVE
+-    t->guest_stack=runtime_low_map((size_t)stack,PROT_READ|PROT_WRITE);
+-    if (!t->guest_stack) { fputs("STOP: cannot allocate a guest thread stack\n",stderr); exit(21); }
+-    t->guest_stack_size=(size_t)stack;
++    if (t->attr.stack_addr) {
++        t->guest_stack=(unsigned char *)t->attr.stack_addr;
++        t->guest_stack_size=(size_t)t->attr.stack;
++    } else {
++        t->guest_stack=acquire_guest_stack((size_t)stack);
++        if (!t->guest_stack) { fputs("STOP: cannot allocate a guest thread stack\n",stderr); exit(21); }
++        t->guest_stack_size=(size_t)stack;
++    }
+ #endif
+     publish(t);
+     /* Publish the handle before the thread can run and inspect itself. */
+@@ -299,6 +368,7 @@ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,
+     if (t->detached) pthread_detach(t->host);
+     pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
+     printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
++    fflush(stdout);
+     return 0;
+ }
+ static ABI int32_t thread_create(GuestThread **out,ThreadAttr **attr,GuestEntry entry,void *argument,const char *name) {
+@@ -364,6 +434,64 @@ static ABI int32_t thread_rename(GuestThread *t,const char *name) {
+     if (t==current) set_host_name(t->name);
+     return 0;
+ }
++static ABI int32_t thread_getname(GuestThread *t,char *name) {
++    if (!find_thread(t)) return ERR(3);
++    if (!name) return ERR(22);
++    snprintf(name,sizeof(t->name),"%s",t->name);
++    return 0;
++}
++typedef struct { uint64_t magic; GuestThread *thread; } UltThread;
++#define ULT_MAGIC UINT64_C(0x554c545448524400)
++static ABI int32_t ult_init(void) { return 0; }
++static ABI int32_t ult_fini(void) { return 0; }
++static ABI int32_t ult_rt_opt_init(void *opt,uint32_t ver) {
++    (void)ver;
++    if (!opt) return (int32_t)0x80810002;
++    memset(opt,0,128);
++    return 0;
++}
++static ABI uint64_t ult_rt_work_size(uint32_t max_threads,uint32_t max_workers) {
++    (void)max_threads; (void)max_workers;
++    return 4096;
++}
++static ABI int32_t ult_rt_create(void *rt,const char *name,uint32_t max_threads,uint32_t max_workers,
++                                 void *work,const void *opt,uint32_t ver) {
++    (void)name; (void)max_threads; (void)max_workers; (void)work; (void)opt; (void)ver;
++    if (!rt) return (int32_t)0x80810002;
++    memset(rt,0,64);
++    return 0;
++}
++static ABI int32_t ult_rt_destroy(void *rt) { (void)rt; return 0; }
++static ABI int32_t ult_create(void *ult,const char *name,GuestEntry entry,void *arg,void *ctx,
++                              size_t ctx_sz,const void *opt,void *rt,uint32_t ver) {
++    (void)ctx; (void)ctx_sz; (void)opt; (void)rt; (void)ver;
++    if (!ult || !entry) return (int32_t)0x80810002;
++    GuestThread *t=NULL;
++    int32_t r=create(&t,NULL,entry,arg,name ? name : "ult",0);
++    if (r) return r;
++    UltThread *u=(UltThread *)ult;
++    u->magic=ULT_MAGIC; u->thread=t;
++    return 0;
++}
++static ABI int32_t ult_join(void *ult,int32_t *status) {
++    UltThread *u=(UltThread *)ult;
++    if (!u || u->magic!=ULT_MAGIC || !u->thread) return (int32_t)0x80810002;
++    void *res=NULL;
++    int32_t r=thread_join(u->thread,&res);
++    if (r) return r;
++    u->magic=0; u->thread=NULL;
++    if (status) *status=(int32_t)(uintptr_t)res;
++    return 0;
++}
++static ABI int32_t ult_try_join(void *ult,int32_t *status) {
++    UltThread *u=(UltThread *)ult;
++    if (!u || u->magic!=ULT_MAGIC || !u->thread) return (int32_t)0x80810002;
++    pthread_mutex_lock(&lock);
++    int fin=u->thread->finished;
++    pthread_mutex_unlock(&lock);
++    if (!fin) return (int32_t)0x8081000b;
++    return ult_join(ult,status);
++}
+ static ABI int32_t thread_equal(GuestThread *a,GuestThread *b) { return a==b; }
+ 
+ /* POSIX (libScePosix) variants return positive errno values. */
+@@ -400,20 +528,29 @@ int32_t runtime_thread_join_spawned(void *thread,void **result) {
+ 
+ uintptr_t runtime_thread_resolve(const char *name) {
+     static const struct { const char *nid; void *fn; } table[]={
+-        {"aI+OeCz8xrQ#p#J",thread_self}, {"EotR8a3ASf4#I#J",thread_self},
+-        {"9BcDykPmo1I#p#J",guest_error},
+-        {"nsYoNRywwNg#p#J",attr_init}, {"62KCwEMmzcM#p#J",attr_destroy},
+-        {"x1X76arYMxU#p#J",attr_get}, {"8+s5BzZjxSg#p#J",attr_affinity},
+-        {"UTXzJbWhhTE#p#J",attr_set_stack}, {"-Wreprtu0Qs#p#J",attr_set_detach},
+-        {"4+h9EzwKF4I#p#J",attr_set_policy}, {"DzES9hQF4f4#p#J",attr_set_param},
+-        {"3qxgM4ezETA#p#J",attr_set_affinity}, {"eXbUSpEaTsA#p#J",attr_set_inherit},
+-        {"JaRMy+QcpeU#p#J",attr_get_detach}, {"-fA+7ZlGDQs#p#J",attr_get_stack},
+-        {"FXPWHNk8Of0#p#J",attr_get_param}, {"El+cQ20DynU#p#J",attr_set_guard},
+-        {"6UgtwV+0zb4#p#J",thread_create}, {"onNY9Byn-W8#p#J",thread_join},
+-        {"4qGrR6eoP9Y#p#J",thread_detach}, {"3kg7rT0NQIs#p#J",thread_exit},
+-        {"T72hz6ffq08#p#J",thread_yield}, {"1tKyG7RlMJo#p#J",thread_get_prio},
+-        {"W0Hpm2X0uPE#p#J",thread_set_prio}, {"bt3CTBKmGyI#p#J",thread_set_affinity}, {"rcrVFJsQWRY#p#J",thread_get_affinity},
+-        {"GBUY7ywdULE#p#J",thread_rename}, {"3PtV6p3QNX4#p#J",thread_equal},
++        {"rNhWz+lvOMU#5#5",set_thread_dtors},
++        {"pB-yGZ2nQ9o#5#5",set_thread_atexit_count}, {"WhCc1w3EhSI#5#5",set_thread_atexit_report},
++        {"aI+OeCz8xrQ#p#J",thread_self}, {"aI+OeCz8xrQ#5#5",thread_self}, {"EotR8a3ASf4#I#J",thread_self},
++        {"9BcDykPmo1I#p#J",guest_error}, {"9BcDykPmo1I#5#5",guest_error},
++        {"nsYoNRywwNg#p#J",attr_init}, {"nsYoNRywwNg#5#5",attr_init}, {"62KCwEMmzcM#p#J",attr_destroy}, {"62KCwEMmzcM#5#5",attr_destroy},
++        {"x1X76arYMxU#p#J",attr_get}, {"x1X76arYMxU#5#5",attr_get}, {"8+s5BzZjxSg#p#J",attr_affinity}, {"8+s5BzZjxSg#5#5",attr_affinity},
++        {"UTXzJbWhhTE#p#J",attr_set_stack}, {"UTXzJbWhhTE#5#5",attr_set_stack},
++        {"Bvn74vj6oLo#p#J",attr_set_stack_addr}, {"Bvn74vj6oLo#5#5",attr_set_stack_addr},
++        {"-Wreprtu0Qs#p#J",attr_set_detach}, {"-Wreprtu0Qs#5#5",attr_set_detach},
++        {"4+h9EzwKF4I#p#J",attr_set_policy}, {"4+h9EzwKF4I#5#5",attr_set_policy}, {"DzES9hQF4f4#p#J",attr_set_param}, {"DzES9hQF4f4#5#5",attr_set_param},
++        {"3qxgM4ezETA#p#J",attr_set_affinity}, {"3qxgM4ezETA#5#5",attr_set_affinity}, {"eXbUSpEaTsA#p#J",attr_set_inherit}, {"eXbUSpEaTsA#5#5",attr_set_inherit},
++        {"JaRMy+QcpeU#p#J",attr_get_detach}, {"JaRMy+QcpeU#5#5",attr_get_detach}, {"-fA+7ZlGDQs#p#J",attr_get_stack},
++        {"FXPWHNk8Of0#p#J",attr_get_param}, {"FXPWHNk8Of0#5#5",attr_get_param}, {"El+cQ20DynU#p#J",attr_set_guard}, {"El+cQ20DynU#5#5",attr_set_guard},
++        {"6UgtwV+0zb4#p#J",thread_create}, {"6UgtwV+0zb4#5#5",thread_create}, {"onNY9Byn-W8#p#J",thread_join}, {"onNY9Byn-W8#5#5",thread_join},
++        {"4qGrR6eoP9Y#p#J",thread_detach}, {"4qGrR6eoP9Y#5#5",thread_detach}, {"3kg7rT0NQIs#p#J",thread_exit}, {"3kg7rT0NQIs#5#5",thread_exit},
++        {"T72hz6ffq08#p#J",thread_yield}, {"T72hz6ffq08#5#5",thread_yield}, {"1tKyG7RlMJo#p#J",thread_get_prio}, {"1tKyG7RlMJo#5#5",thread_get_prio},
++        {"W0Hpm2X0uPE#p#J",thread_set_prio}, {"W0Hpm2X0uPE#5#5",thread_set_prio}, {"bt3CTBKmGyI#p#J",thread_set_affinity}, {"bt3CTBKmGyI#5#5",thread_set_affinity}, {"rcrVFJsQWRY#p#J",thread_get_affinity}, {"rcrVFJsQWRY#5#5",thread_get_affinity},
++        {"GBUY7ywdULE#p#J",thread_rename}, {"How7B8Oet6k#p#J",thread_getname}, {"How7B8Oet6k#5#5",thread_getname},
++        {"3PtV6p3QNX4#p#J",thread_equal}, {"3PtV6p3QNX4#5#5",thread_equal},
++        {"hZIg1EWGsHM#D#E",ult_init}, {"d-kSG2fLrvI#D#E",ult_fini},
++        {"V2u3WLrwh64#D#E",ult_rt_opt_init}, {"grs2pbc2awM#D#E",ult_rt_work_size},
++        {"jw9FkZBXo-g#D#E",ult_rt_create}, {"-gxcs521SvA#D#E",ult_rt_destroy},
++        {"znI3q8S7KQ4#D#E",ult_create}, {"gCeAI57LGgI#D#E",ult_join}, {"DsW+3FTXL0Q#D#E",ult_try_join},
+         {"wtkt-teR1so#I#J",posix_attr_init}, {"zHchY8ft5pk#I#J",posix_attr_destroy},
+         {"E+tyo3lp5Lw#I#J",posix_attr_set_detach}, {"2Q0z6rnBrTE#I#J",posix_attr_set_stack},
+         {"euKRgm0Vn2M#I#J",posix_attr_set_param}, {"OxhIB8LB-PQ#I#J",posix_create},
+diff --git a/src/runtime_time.c b/src/runtime_time.c
+index c5470c1..f586511 100644
+--- a/src/runtime_time.c
++++ b/src/runtime_time.c
+@@ -20,7 +20,7 @@ static ABI int guest_gettimeofday(GuestTimeval *value,GuestTimezone *zone) {
+     return 0;
+ }
+ uintptr_t runtime_time_resolve(const char *name) {
+-    if (!strcmp(name,"n88vx3C5nW8#I#J")) return (uintptr_t)guest_gettimeofday;
++    if (!strcmp(name,"n88vx3C5nW8#I#J") || !strcmp(name,"n88vx3C5nW8#5#5")) return (uintptr_t)guest_gettimeofday;
+     return 0;
+ }
+ #else
+diff --git a/tools/android/prepare/game_check.cpp b/tools/android/prepare/game_check.cpp
+index abb2f67..fb1820a 100644
+--- a/tools/android/prepare/game_check.cpp
++++ b/tools/android/prepare/game_check.cpp
+@@ -107,6 +107,16 @@ std::optional<Problem> game_problem(const std::string& game, const std::string&
+     std::string title = get("TITLE_ID"), version = get("APP_VER");
+     // A TITLE_ID/APP_VER stored as an integer never equals the strings below, as in Python.
+     auto is_int = [&](const char* k) { auto it = info.find(k); return it != info.end() && it->second.is_int; };
++    if (!is_int("TITLE_ID") && title == "CUSA29578") {
++        const char* experimental = std::getenv("BB_SOP_EXPERIMENTAL");
++        if (!experimental || std::string(experimental) != "1")
++            return Problem{"sop_opt_in", title, version};
++        if (is_int("APP_VER") || (version != "01.00" && version != "01.32"))
++            return Problem{"sop_version", title, version};
++        // The dump's reference hash is not known yet. The AOT library still
++        // has to match the exact linked image at runtime.
++        return std::nullopt;
++    }
+     if (image_hash == SUPPORTED_IMAGE) {
+         bool unreadable = false;
+         bool broken = any_broken(path_join(game, CHECKED_FOLDER), &unreadable);
+@@ -124,6 +134,10 @@ std::optional<Problem> game_problem(const std::string& game, const std::string&
+ std::string game_explain(const Problem& p) {
+     std::string found = "Found " + p.title + " version " + p.version + " (sce_sys/param.sfo).";
+     const std::string& k = p.kind;
++    if (k == "sop_opt_in")
++        return found + " Set BB_SOP_EXPERIMENTAL=1 to prepare Stranger of Paradise for experimental AOT testing.";
++    if (k == "sop_version")
++        return found + " The experimental Stranger of Paradise profile requires version 1.00 or 1.32.";
+     if (k == "missing_update")
+         return found + " bbport needs the 1.09 update merged into the game folder: copy everything from the dumped 1.09 "
+                        "update (e.g. CUSA03173-patch) into the game folder, replacing files (eboot.bin and sce_sys too).";
+diff --git a/src/runtime_eventflag.c b/src/runtime_eventflag.c
+new file mode 100644
+--- /dev/null
++++ b/src/runtime_eventflag.c
+@@ -0,0 +1,131 @@
++/* PS4 event flags, with FIFO host waiters for both guest queue policies. */
++#define _GNU_SOURCE
++#include "runtime.h"
++#ifndef _WIN32
++#include <pthread.h>
++#include <errno.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <time.h>
++#define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
++typedef struct EventWaiter {
++    uint64_t bits, result;
++    uint32_t mode;
++    int done;
++    int32_t error;
++    pthread_cond_t cond;
++    struct EventWaiter *next;
++} EventWaiter;
++typedef struct EventFlag {
++    uint64_t bits;
++    uint32_t attr;
++    unsigned active;
++    int deleted;
++    EventWaiter *waiters;
++    struct EventFlag *next;
++} EventFlag;
++static pthread_mutex_t event_lock=PTHREAD_MUTEX_INITIALIZER;
++static EventFlag *event_flags;
++static EventFlag *lookup_event(EventFlag *handle) {
++    for (EventFlag *f=event_flags;f;f=f->next) if (f==handle) return f;
++    return NULL;
++}
++static uint64_t event_now(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC,&t);
++    return (uint64_t)t.tv_sec*1000000000+(uint64_t)t.tv_nsec;
++}
++static int event_ready(EventFlag *f,EventWaiter *w) {
++    return (w->mode&15)==1 ? (f->bits&w->bits)==w->bits : (f->bits&w->bits)!=0;
++}
++static void event_satisfy(EventFlag *f,EventWaiter *w) {
++    w->result=f->bits;
++    if ((w->mode&0xf0)==0x10) f->bits=0;
++    else if ((w->mode&0xf0)==0x20) f->bits&=~w->bits;
++    w->done=1;
++}
++static ABI int32_t event_create(EventFlag **out,const char *name,uint32_t attr,uint64_t initial,const void *options) {
++    if (!out || !name || options || (attr&~0x33u) || (attr&15)>2 || (attr&0xf0)>0x20) return ERR(22);
++    EventFlag *f=calloc(1,sizeof(*f));
++    if (!f) return ERR(12);
++    f->attr=attr; f->bits=initial;
++    pthread_mutex_lock(&event_lock);
++    f->next=event_flags; event_flags=f; *out=f;
++    pthread_mutex_unlock(&event_lock);
++    return 0;
++}
++static int32_t event_wait_common(EventFlag *handle,uint64_t bits,uint32_t mode,uint64_t *result,uint32_t *timeout,int poll) {
++    if (!bits || (mode&15)<1 || (mode&15)>2 || (mode&0xf0)>0x20 || (mode&~0x3fu)) return ERR(22);
++    pthread_mutex_lock(&event_lock);
++    EventFlag *f=lookup_event(handle);
++    int32_t rc=0;
++    EventWaiter w={.bits=bits,.mode=mode};
++    if (!f) rc=ERR(3);
++    else if ((f->attr&0xf0)==0x10 && f->waiters) rc=ERR(1);
++    else if (event_ready(f,&w)) { event_satisfy(f,&w); if (result) *result=w.result; }
++    else if (poll) { if (result) *result=f->bits; rc=ERR(16); }
++    else if (timeout && !*timeout) { if (result) *result=f->bits; rc=ERR(60); }
++    else {
++        pthread_condattr_t attr;
++        pthread_condattr_init(&attr); pthread_condattr_setclock(&attr,CLOCK_MONOTONIC);
++        pthread_cond_init(&w.cond,&attr); pthread_condattr_destroy(&attr);
++        EventWaiter **tail=&f->waiters; while (*tail) tail=&(*tail)->next;
++        *tail=&w; ++f->active;
++        const uint64_t deadline=timeout ? event_now()+(uint64_t)*timeout*1000 : 0;
++        const struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
++        while (!w.done) {
++            int e=timeout ? pthread_cond_timedwait(&w.cond,&event_lock,&end) : pthread_cond_wait(&w.cond,&event_lock);
++            if (e && !w.done) {
++                EventWaiter **link=&f->waiters; while (*link!=&w) link=&(*link)->next;
++                *link=w.next; w.result=f->bits; w.error=e==ETIMEDOUT ? ERR(60) : ERR(22); w.done=1;
++            }
++        }
++        rc=w.error; if (result) *result=w.result;
++        if (timeout) { uint64_t now=event_now(); *timeout=(uint32_t)(now>=deadline ? 0 : (deadline-now)/1000); }
++        pthread_cond_destroy(&w.cond);
++        if (!--f->active && f->deleted) free(f);
++    }
++    pthread_mutex_unlock(&event_lock);
++    return rc;
++}
++static ABI int32_t event_wait(EventFlag *f,uint64_t bits,uint32_t mode,uint64_t *result,uint32_t *timeout) { return event_wait_common(f,bits,mode,result,timeout,0); }
++static ABI int32_t event_poll(EventFlag *f,uint64_t bits,uint32_t mode,uint64_t *result) { return event_wait_common(f,bits,mode,result,NULL,1); }
++static ABI int32_t event_set(EventFlag *handle,uint64_t bits) {
++    pthread_mutex_lock(&event_lock); EventFlag *f=lookup_event(handle);
++    if (!f) { pthread_mutex_unlock(&event_lock); return ERR(3); }
++    f->bits|=bits;
++    EventWaiter **link=&f->waiters;
++    while (*link) {
++        EventWaiter *w=*link;
++        if (!event_ready(f,w)) { link=&w->next; continue; }
++        *link=w->next; event_satisfy(f,w); pthread_cond_signal(&w->cond);
++    }
++    pthread_mutex_unlock(&event_lock); return 0;
++}
++static ABI int32_t event_clear(EventFlag *handle,uint64_t bits) {
++    pthread_mutex_lock(&event_lock); EventFlag *f=lookup_event(handle);
++    if (f) f->bits&=bits;
++    pthread_mutex_unlock(&event_lock); return f ? 0 : ERR(3);
++}
++static ABI int32_t event_delete(EventFlag *handle) {
++    pthread_mutex_lock(&event_lock); EventFlag **link=&event_flags;
++    while (*link && *link!=handle) link=&(*link)->next;
++    EventFlag *f=*link;
++    if (!f) { pthread_mutex_unlock(&event_lock); return ERR(3); }
++    *link=f->next; f->deleted=1;
++    for (EventWaiter *w=f->waiters;w;w=w->next) { w->error=ERR(13); w->result=f->bits; w->done=1; pthread_cond_signal(&w->cond); }
++    f->waiters=NULL;
++    if (!f->active) free(f);
++    pthread_mutex_unlock(&event_lock); return 0;
++}
++uintptr_t runtime_eventflag_resolve(const char *name) {
++    static const RuntimeExport exports[]={
++        {"sceKernelCreateEventFlag",event_create},{"sceKernelDeleteEventFlag",event_delete},
++        {"sceKernelSetEventFlag",event_set},{"sceKernelClearEventFlag",event_clear},
++        {"sceKernelWaitEventFlag",event_wait},{"sceKernelPollEventFlag",event_poll},
++    };
++    return RUNTIME_LOOKUP(exports,name);
++}
++#else
++uintptr_t runtime_eventflag_resolve(const char *name) { (void)name; return 0; }
++#endif
+diff --git a/src/runtime_json.c b/src/runtime_json.c
+new file mode 100644
+--- /dev/null
++++ b/src/runtime_json.c
+@@ -0,0 +1,638 @@
++/* PS4 libSceJson2 (sce::Json) implementation.
++ * Every guest wrapper (Initializer, String, Value, Object, Array) is 8 bytes
++ * holding a refcounted host object; Array::iterator is 16 bytes (sret ABI). */
++#define _GNU_SOURCE
++#include "runtime.h"
++#include "guest_cpu.h"
++#include <ctype.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifndef _WIN32
++
++enum {
++    J_NULL = 0,
++    J_BOOL = 1,
++    J_INT = 2,
++    J_UINT = 3,
++    J_REAL = 4,
++    J_STRING = 5,
++    J_ARRAY = 6,
++    J_OBJECT = 7,
++};
++
++typedef struct JsonStr {
++    _Atomic int refcnt;
++    size_t len;
++    char buf[];
++} JsonStr;
++
++struct JsonNode;
++typedef struct JsonArr {
++    _Atomic int refcnt;
++    size_t len, cap;
++    struct JsonNode **items;
++} JsonArr;
++
++typedef struct JsonKV {
++    char *key;
++    struct JsonNode *val;
++} JsonKV;
++
++typedef struct JsonObj {
++    _Atomic int refcnt;
++    size_t len, cap;
++    JsonKV *entries;
++} JsonObj;
++
++typedef struct JsonNode {
++    _Atomic int refcnt;
++    int32_t type;
++    uint8_t bool_val;
++    int64_t int_val;
++    uint64_t uint_val;
++    double real_val;
++    JsonStr *str_slot;
++    JsonArr *arr_slot;
++    JsonObj *obj_slot;
++} JsonNode;
++
++typedef struct { JsonStr *s; } GuestStr;
++typedef struct { JsonNode *n; } GuestVal;
++typedef struct { JsonArr *a; } GuestArr;
++typedef struct { JsonObj *o; } GuestObj;
++typedef struct { JsonNode **ptr; JsonNode **end; } GuestIter;
++
++static JsonStr g_empty_str = { 1, 0 };
++static JsonArr g_empty_arr = { 1, 0, 0, NULL };
++static JsonObj g_empty_obj = { 1, 0, 0, NULL };
++static JsonNode g_null_node = { 1, J_NULL, 0, 0, 0, 0.0, &g_empty_str, &g_empty_arr, &g_empty_obj };
++static JsonNode *g_null_ptr = &g_null_node;
++
++static JsonStr *jstr_new(const char *s, size_t len) {
++    JsonStr *js = malloc(sizeof(JsonStr) + len + 1);
++    if (!js) return &g_empty_str;
++    atomic_init(&js->refcnt, 1);
++    js->len = len;
++    if (len && s) memcpy(js->buf, s, len);
++    js->buf[len] = '\0';
++    return js;
++}
++static JsonStr *jstr_ref(JsonStr *js) {
++    if (!js || js == &g_empty_str) return &g_empty_str;
++    atomic_fetch_add_explicit(&js->refcnt, 1, memory_order_relaxed);
++    return js;
++}
++static void jstr_unref(JsonStr *js) {
++    if (!js || js == &g_empty_str) return;
++    if (atomic_fetch_sub_explicit(&js->refcnt, 1, memory_order_acq_rel) == 1) free(js);
++}
++
++static JsonArr *jarr_new(void) {
++    JsonArr *a = calloc(1, sizeof(JsonArr));
++    if (!a) return &g_empty_arr;
++    atomic_init(&a->refcnt, 1);
++    return a;
++}
++static JsonArr *jarr_ref(JsonArr *a) {
++    if (!a || a == &g_empty_arr) return &g_empty_arr;
++    atomic_fetch_add_explicit(&a->refcnt, 1, memory_order_relaxed);
++    return a;
++}
++static void jnode_unref(JsonNode *n);
++static void jarr_unref(JsonArr *a) {
++    if (!a || a == &g_empty_arr) return;
++    if (atomic_fetch_sub_explicit(&a->refcnt, 1, memory_order_acq_rel) == 1) {
++        for (size_t i = 0; i < a->len; ++i) jnode_unref(a->items[i]);
++        free(a->items);
++        free(a);
++    }
++}
++
++static JsonObj *jobj_new(void) {
++    JsonObj *o = calloc(1, sizeof(JsonObj));
++    if (!o) return &g_empty_obj;
++    atomic_init(&o->refcnt, 1);
++    return o;
++}
++static JsonObj *jobj_ref(JsonObj *o) {
++    if (!o || o == &g_empty_obj) return &g_empty_obj;
++    atomic_fetch_add_explicit(&o->refcnt, 1, memory_order_relaxed);
++    return o;
++}
++static void jobj_unref(JsonObj *o) {
++    if (!o || o == &g_empty_obj) return;
++    if (atomic_fetch_sub_explicit(&o->refcnt, 1, memory_order_acq_rel) == 1) {
++        for (size_t i = 0; i < o->len; ++i) {
++            free(o->entries[i].key);
++            jnode_unref(o->entries[i].val);
++        }
++        free(o->entries);
++        free(o);
++    }
++}
++
++static JsonNode *jnode_new(int32_t type) {
++    JsonNode *n = calloc(1, sizeof(JsonNode));
++    if (!n) return &g_null_node;
++    atomic_init(&n->refcnt, 1);
++    n->type = type;
++    n->str_slot = &g_empty_str;
++    n->arr_slot = &g_empty_arr;
++    n->obj_slot = &g_empty_obj;
++    return n;
++}
++static JsonNode *jnode_ref(JsonNode *n) {
++    if (!n || n == &g_null_node) return &g_null_node;
++    atomic_fetch_add_explicit(&n->refcnt, 1, memory_order_relaxed);
++    return n;
++}
++static void jnode_unref(JsonNode *n) {
++    if (!n || n == &g_null_node) return;
++    if (atomic_fetch_sub_explicit(&n->refcnt, 1, memory_order_acq_rel) == 1) {
++        jstr_unref(n->str_slot);
++        jarr_unref(n->arr_slot);
++        jobj_unref(n->obj_slot);
++        free(n);
++    }
++}
++
++static void jarr_push(JsonArr *a, JsonNode *n) {
++    if (!a || a == &g_empty_arr) return;
++    if (a->len == a->cap) {
++        size_t nc = a->cap ? a->cap * 2 : 8;
++        JsonNode **ni = realloc(a->items, nc * sizeof(*ni));
++        if (!ni) return;
++        a->items = ni;
++        a->cap = nc;
++    }
++    a->items[a->len++] = jnode_ref(n);
++}
++
++static JsonNode **jobj_get_slot(JsonObj *o, const char *key, int create) {
++    if (!o || o == &g_empty_obj || !key) return NULL;
++    for (size_t i = 0; i < o->len; ++i)
++        if (!strcmp(o->entries[i].key, key)) return &o->entries[i].val;
++    if (!create) return NULL;
++    if (o->len == o->cap) {
++        size_t nc = o->cap ? o->cap * 2 : 8;
++        JsonKV *ne = realloc(o->entries, nc * sizeof(*ne));
++        if (!ne) return NULL;
++        o->entries = ne;
++        o->cap = nc;
++    }
++    size_t idx = o->len++;
++    o->entries[idx].key = strdup(key);
++    o->entries[idx].val = &g_null_node;
++    return &o->entries[idx].val;
++}
++
++/* ---- Initializer ---- */
++static ABI void *json_init_ctor(void **self) { if (self) *self = NULL; return self; }
++static ABI void *json_init_dtor(void **self) { return self; }
++static ABI int32_t json_init_init(void **self, const void *param) { (void)self; (void)param; return 0; }
++static ABI int32_t json_init_term(void **self) { (void)self; return 0; }
++
++/* ---- String ---- */
++static ABI void *json_str_ctor(GuestStr *self) { self->s = &g_empty_str; return self; }
++static ABI void *json_str_ctor_cstr(GuestStr *self, const char *s) {
++    self->s = s ? jstr_new(s, strlen(s)) : &g_empty_str;
++    return self;
++}
++static ABI void *json_str_dtor(GuestStr *self) { jstr_unref(self->s); self->s = &g_empty_str; return self; }
++static ABI const char *json_str_cstr(const GuestStr *self) {
++    return (self && self->s) ? self->s->buf : "";
++}
++static ABI uint64_t json_str_len(const GuestStr *self) {
++    return (self && self->s) ? (uint64_t)self->s->len : 0;
++}
++
++/* ---- Array & Array::iterator ---- */
++static ABI void *json_arr_ctor(GuestArr *self) { self->a = jarr_new(); return self; }
++static ABI void *json_arr_copy(GuestArr *self, const GuestArr *other) {
++    self->a = (other && other->a) ? jarr_ref(other->a) : jarr_new();
++    return self;
++}
++static ABI void *json_arr_dtor(GuestArr *self) { jarr_unref(self->a); self->a = &g_empty_arr; return self; }
++static ABI void json_arr_clear(GuestArr *self) {
++    if (!self->a || self->a == &g_empty_arr) return;
++    for (size_t i = 0; i < self->a->len; ++i) jnode_unref(self->a->items[i]);
++    self->a->len = 0;
++}
++static ABI void json_arr_push(GuestArr *self, const GuestVal *val) {
++    if (!self->a || self->a == &g_empty_arr) self->a = jarr_new();
++    jarr_push(self->a, val ? val->n : &g_null_node);
++}
++static ABI uint64_t json_arr_size(const GuestArr *self) {
++    return (self && self->a) ? (uint64_t)self->a->len : 0;
++}
++static ABI const GuestVal *json_arr_front(const GuestArr *self) {
++    if (self && self->a && self->a->len > 0) return (const GuestVal *)&self->a->items[0];
++    return (const GuestVal *)&g_null_ptr;
++}
++static ABI GuestIter *json_arr_begin(GuestIter *out, const GuestArr *self) {
++    if (self && self->a && self->a->len > 0) {
++        out->ptr = self->a->items;
++        out->end = self->a->items + self->a->len;
++    } else {
++        out->ptr = NULL;
++        out->end = NULL;
++    }
++    return out;
++}
++static ABI GuestIter *json_arr_end(GuestIter *out, const GuestArr *self) {
++    if (self && self->a && self->a->len > 0) {
++        out->ptr = self->a->items + self->a->len;
++        out->end = out->ptr;
++    } else {
++        out->ptr = NULL;
++        out->end = NULL;
++    }
++    return out;
++}
++static ABI void *json_iter_dtor(GuestIter *it) { return it; }
++static ABI GuestIter *json_iter_inc(GuestIter *it) { if (it->ptr) ++it->ptr; return it; }
++static ABI uint8_t json_iter_ne(const GuestIter *a, const GuestIter *b) { return a->ptr != b->ptr ? 1 : 0; }
++static ABI const GuestVal *json_iter_deref(const GuestIter *it) {
++    return it->ptr ? (const GuestVal *)it->ptr : (const GuestVal *)&g_null_ptr;
++}
++
++/* ---- Object ---- */
++static ABI void *json_obj_ctor(GuestObj *self) { self->o = jobj_new(); return self; }
++static ABI void *json_obj_copy(GuestObj *self, const GuestObj *other) {
++    self->o = (other && other->o) ? jobj_ref(other->o) : jobj_new();
++    return self;
++}
++static ABI void *json_obj_dtor(GuestObj *self) { jobj_unref(self->o); self->o = &g_empty_obj; return self; }
++static ABI void json_obj_clear(GuestObj *self) {
++    if (!self->o || self->o == &g_empty_obj) return;
++    for (size_t i = 0; i < self->o->len; ++i) {
++        free(self->o->entries[i].key);
++        jnode_unref(self->o->entries[i].val);
++    }
++    self->o->len = 0;
++}
++static ABI GuestVal *json_obj_index(GuestObj *self, const GuestStr *key) {
++    if (!self->o || self->o == &g_empty_obj) self->o = jobj_new();
++    const char *k = (key && key->s) ? key->s->buf : "";
++    JsonNode **slot = jobj_get_slot(self->o, k, 1);
++    return slot ? (GuestVal *)slot : (GuestVal *)&g_null_ptr;
++}
++
++/* ---- Value ---- */
++static ABI void *json_val_ctor(GuestVal *self) { self->n = &g_null_node; return self; }
++static ABI void *json_val_ctor_bool(GuestVal *self, uint8_t b) {
++    JsonNode *n = jnode_new(J_BOOL); n->bool_val = b ? 1 : 0; n->int_val = n->bool_val; n->uint_val = n->bool_val;
++    self->n = n; return self;
++}
++static ABI void *json_val_ctor_long(GuestVal *self, int64_t v) {
++    JsonNode *n = jnode_new(J_INT); n->int_val = v; n->uint_val = (uint64_t)v; n->real_val = (double)v;
++    self->n = n; return self;
++}
++static ABI void *json_val_ctor_ulong(GuestVal *self, uint64_t v) {
++    JsonNode *n = jnode_new(J_UINT); n->uint_val = v; n->int_val = (int64_t)v; n->real_val = (double)v;
++    self->n = n; return self;
++}
++static ABI void *json_val_ctor_cstr(GuestVal *self, const char *s) {
++    JsonNode *n = jnode_new(J_STRING); n->str_slot = s ? jstr_new(s, strlen(s)) : &g_empty_str;
++    self->n = n; return self;
++}
++static ABI void *json_val_ctor_str(GuestVal *self, const GuestStr *s) {
++    JsonNode *n = jnode_new(J_STRING); n->str_slot = (s && s->s) ? jstr_ref(s->s) : &g_empty_str;
++    self->n = n; return self;
++}
++static ABI void *json_val_ctor_arr(GuestVal *self, const GuestArr *a) {
++    JsonNode *n = jnode_new(J_ARRAY); n->arr_slot = (a && a->a) ? jarr_ref(a->a) : jarr_new();
++    self->n = n; return self;
++}
++static ABI void *json_val_ctor_obj(GuestVal *self, const GuestObj *o) {
++    JsonNode *n = jnode_new(J_OBJECT); n->obj_slot = (o && o->o) ? jobj_ref(o->o) : jobj_new();
++    self->n = n; return self;
++}
++static ABI void *json_val_dtor(GuestVal *self) { jnode_unref(self->n); self->n = &g_null_node; return self; }
++static ABI GuestVal *json_val_assign(GuestVal *self, const GuestVal *other) {
++    JsonNode *nn = other ? jnode_ref(other->n) : &g_null_node;
++    jnode_unref(self->n);
++    self->n = nn;
++    return self;
++}
++static ABI int32_t json_val_set_obj(GuestVal *self, const GuestObj *o) {
++    JsonNode *n = jnode_new(J_OBJECT); n->obj_slot = (o && o->o) ? jobj_ref(o->o) : jobj_new();
++    jnode_unref(self->n);
++    self->n = n;
++    return 0;
++}
++static ABI void json_val_clear(GuestVal *self) { jnode_unref(self->n); self->n = &g_null_node; }
++static ABI int32_t json_val_type(const GuestVal *self) { return (self && self->n) ? self->n->type : J_NULL; }
++static ABI const uint8_t *json_val_bool(const GuestVal *self) { return (self && self->n) ? &self->n->bool_val : &g_null_node.bool_val; }
++static ABI const int64_t *json_val_int(const GuestVal *self) { return (self && self->n) ? &self->n->int_val : &g_null_node.int_val; }
++static ABI const uint64_t *json_val_uint(const GuestVal *self) { return (self && self->n) ? &self->n->uint_val : &g_null_node.uint_val; }
++static ABI const GuestStr *json_val_str(const GuestVal *self) { return (self && self->n) ? (const GuestStr *)&self->n->str_slot : (const GuestStr *)&g_null_node.str_slot; }
++static ABI const GuestArr *json_val_arr(const GuestVal *self) { return (self && self->n) ? (const GuestArr *)&self->n->arr_slot : (const GuestArr *)&g_null_node.arr_slot; }
++static ABI uint64_t json_val_count(const GuestVal *self) {
++    if (!self || !self->n) return 0;
++    if (self->n->type == J_ARRAY && self->n->arr_slot) return (uint64_t)self->n->arr_slot->len;
++    if (self->n->type == J_OBJECT && self->n->obj_slot) return (uint64_t)self->n->obj_slot->len;
++    return 0;
++}
++static ABI const GuestVal *json_val_index(const GuestVal *self, const char *key) {
++    if (self && self->n && self->n->type == J_OBJECT && self->n->obj_slot && key) {
++        JsonNode **slot = jobj_get_slot(self->n->obj_slot, key, 0);
++        if (slot) return (const GuestVal *)slot;
++    }
++    return (const GuestVal *)&g_null_ptr;
++}
++
++/* ---- Serializer ---- */
++typedef struct { char *buf; size_t len, cap; } JBuf;
++static void jb_put(JBuf *b, const char *s, size_t n) {
++    if (b->len + n + 1 > b->cap) {
++        size_t nc = b->cap ? b->cap * 2 : 256;
++        while (nc < b->len + n + 1) nc *= 2;
++        char *nb = realloc(b->buf, nc);
++        if (!nb) return;
++        b->buf = nb; b->cap = nc;
++    }
++    memcpy(b->buf + b->len, s, n);
++    b->len += n;
++    b->buf[b->len] = '\0';
++}
++static void jb_esc(JBuf *b, const char *s, size_t len) {
++    jb_put(b, "\"", 1);
++    for (size_t i = 0; i < len; ++i) {
++        unsigned char c = (unsigned char)s[i];
++        if (c == '"' || c == '\\') { char e[2] = {'\\', (char)c}; jb_put(b, e, 2); }
++        else if (c == '\n') jb_put(b, "\\n", 2);
++        else if (c == '\r') jb_put(b, "\\r", 2);
++        else if (c == '\t') jb_put(b, "\\t", 2);
++        else if (c < 0x20) { char e[7]; snprintf(e, sizeof(e), "\\u%04x", c); jb_put(b, e, 6); }
++        else jb_put(b, (const char *)&c, 1);
++    }
++    jb_put(b, "\"", 1);
++}
++static void jnode_ser(JBuf *b, const JsonNode *n) {
++    char num[64];
++    if (!n || n->type == J_NULL) { jb_put(b, "null", 4); return; }
++    switch (n->type) {
++    case J_BOOL: jb_put(b, n->bool_val ? "true" : "false", n->bool_val ? 4 : 5); break;
++    case J_INT: snprintf(num, sizeof(num), "%lld", (long long)n->int_val); jb_put(b, num, strlen(num)); break;
++    case J_UINT: snprintf(num, sizeof(num), "%llu", (unsigned long long)n->uint_val); jb_put(b, num, strlen(num)); break;
++    case J_REAL: snprintf(num, sizeof(num), "%.17g", n->real_val); jb_put(b, num, strlen(num)); break;
++    case J_STRING: jb_esc(b, n->str_slot ? n->str_slot->buf : "", n->str_slot ? n->str_slot->len : 0); break;
++    case J_ARRAY:
++        jb_put(b, "[", 1);
++        for (size_t i = 0; n->arr_slot && i < n->arr_slot->len; ++i) {
++            if (i) jb_put(b, ",", 1);
++            jnode_ser(b, n->arr_slot->items[i]);
++        }
++        jb_put(b, "]", 1);
++        break;
++    case J_OBJECT:
++        jb_put(b, "{", 1);
++        for (size_t i = 0; n->obj_slot && i < n->obj_slot->len; ++i) {
++            if (i) jb_put(b, ",", 1);
++            jb_esc(b, n->obj_slot->entries[i].key, strlen(n->obj_slot->entries[i].key));
++            jb_put(b, ":", 1);
++            jnode_ser(b, n->obj_slot->entries[i].val);
++        }
++        jb_put(b, "}", 1);
++        break;
++    }
++}
++static ABI int32_t json_val_serialize(GuestVal *self, GuestStr *out) {
++    if (!out) return -1;
++    JBuf b = {NULL, 0, 0};
++    jb_put(&b, "", 0);
++    jnode_ser(&b, self ? self->n : &g_null_node);
++    jstr_unref(out->s);
++    out->s = b.buf ? jstr_new(b.buf, b.len) : &g_empty_str;
++    free(b.buf);
++    return 0;
++}
++
++/* ---- Parser ---- */
++typedef struct { const char *p, *end; } JP;
++static void jp_ws(JP *jp) {
++    while (jp->p < jp->end && (*jp->p == ' ' || *jp->p == '\t' || *jp->p == '\n' || *jp->p == '\r')) ++jp->p;
++}
++static char *jp_raw_str(JP *jp, size_t *out_len) {
++    if (jp->p >= jp->end || *jp->p != '"') return NULL;
++    ++jp->p;
++    JBuf b = {NULL, 0, 0};
++    jb_put(&b, "", 0);
++    while (jp->p < jp->end && *jp->p != '"') {
++        char c = *jp->p++;
++        if (c == '\\') {
++            if (jp->p >= jp->end) { free(b.buf); return NULL; }
++            char e = *jp->p++;
++            switch (e) {
++            case '"': case '\\': case '/': jb_put(&b, &e, 1); break;
++            case 'b': jb_put(&b, "\b", 1); break;
++            case 'f': jb_put(&b, "\f", 1); break;
++            case 'n': jb_put(&b, "\n", 1); break;
++            case 'r': jb_put(&b, "\r", 1); break;
++            case 't': jb_put(&b, "\t", 1); break;
++            case 'u':
++                if (jp->p + 4 <= jp->end) {
++                    unsigned v = 0;
++                    for (int k = 0; k < 4; ++k) {
++                        char h = jp->p[k];
++                        v <<= 4;
++                        if (h >= '0' && h <= '9') v |= (unsigned)(h - '0');
++                        else if (h >= 'a' && h <= 'f') v |= (unsigned)(h - 'a' + 10);
++                        else if (h >= 'A' && h <= 'F') v |= (unsigned)(h - 'A' + 10);
++                    }
++                    jp->p += 4;
++                    if (v < 0x80) { char ch = (char)v; jb_put(&b, &ch, 1); }
++                    else if (v < 0x800) {
++                        char ch[2] = {(char)(0xC0 | (v >> 6)), (char)(0x80 | (v & 63))};
++                        jb_put(&b, ch, 2);
++                    } else {
++                        char ch[3] = {(char)(0xE0 | (v >> 12)), (char)(0x80 | ((v >> 6) & 63)), (char)(0x80 | (v & 63))};
++                        jb_put(&b, ch, 3);
++                    }
++                }
++                break;
++            default: jb_put(&b, &e, 1); break;
++            }
++        } else {
++            jb_put(&b, &c, 1);
++        }
++    }
++    if (jp->p >= jp->end || *jp->p != '"') { free(b.buf); return NULL; }
++    ++jp->p;
++    if (out_len) *out_len = b.len;
++    return b.buf;
++}
++
++static JsonNode *jp_val(JP *jp, int depth) {
++    if (depth > 64) return NULL;
++    jp_ws(jp);
++    if (jp->p >= jp->end) return NULL;
++    char c = *jp->p;
++    if (c == 'n' && jp->p + 4 <= jp->end && !memcmp(jp->p, "null", 4)) {
++        jp->p += 4; return &g_null_node;
++    }
++    if (c == 't' && jp->p + 4 <= jp->end && !memcmp(jp->p, "true", 4)) {
++        jp->p += 4; JsonNode *n = jnode_new(J_BOOL); n->bool_val = 1; n->int_val = 1; n->uint_val = 1; return n;
++    }
++    if (c == 'f' && jp->p + 5 <= jp->end && !memcmp(jp->p, "false", 5)) {
++        jp->p += 5; return jnode_new(J_BOOL);
++    }
++    if (c == '"') {
++        size_t len = 0; char *s = jp_raw_str(jp, &len);
++        if (!s) return NULL;
++        JsonNode *n = jnode_new(J_STRING); n->str_slot = jstr_new(s, len); free(s); return n;
++    }
++    if (c == '[') {
++        ++jp->p;
++        JsonNode *n = jnode_new(J_ARRAY); n->arr_slot = jarr_new();
++        jp_ws(jp);
++        if (jp->p < jp->end && *jp->p == ']') { ++jp->p; return n; }
++        for (;;) {
++            JsonNode *item = jp_val(jp, depth + 1);
++            if (!item) { jnode_unref(n); return NULL; }
++            jarr_push(n->arr_slot, item); jnode_unref(item);
++            jp_ws(jp);
++            if (jp->p < jp->end && *jp->p == ',') { ++jp->p; continue; }
++            if (jp->p < jp->end && *jp->p == ']') { ++jp->p; return n; }
++            jnode_unref(n); return NULL;
++        }
++    }
++    if (c == '{') {
++        ++jp->p;
++        JsonNode *n = jnode_new(J_OBJECT); n->obj_slot = jobj_new();
++        jp_ws(jp);
++        if (jp->p < jp->end && *jp->p == '}') { ++jp->p; return n; }
++        for (;;) {
++            jp_ws(jp);
++            size_t klen = 0; char *k = jp_raw_str(jp, &klen);
++            if (!k) { jnode_unref(n); return NULL; }
++            jp_ws(jp);
++            if (jp->p >= jp->end || *jp->p != ':') { free(k); jnode_unref(n); return NULL; }
++            ++jp->p;
++            JsonNode *v = jp_val(jp, depth + 1);
++            if (!v) { free(k); jnode_unref(n); return NULL; }
++            JsonNode **slot = jobj_get_slot(n->obj_slot, k, 1);
++            free(k);
++            if (slot) { jnode_unref(*slot); *slot = v; } else jnode_unref(v);
++            jp_ws(jp);
++            if (jp->p < jp->end && *jp->p == ',') { ++jp->p; continue; }
++            if (jp->p < jp->end && *jp->p == '}') { ++jp->p; return n; }
++            jnode_unref(n); return NULL;
++        }
++    }
++    if (c == '-' || (c >= '0' && c <= '9')) {
++        const char *start = jp->p;
++        int is_neg = (c == '-'), is_real = 0;
++        if (is_neg) ++jp->p;
++        while (jp->p < jp->end && isdigit((unsigned char)*jp->p)) ++jp->p;
++        if (jp->p < jp->end && *jp->p == '.') { is_real = 1; ++jp->p; while (jp->p < jp->end && isdigit((unsigned char)*jp->p)) ++jp->p; }
++        if (jp->p < jp->end && (*jp->p == 'e' || *jp->p == 'E')) {
++            is_real = 1; ++jp->p;
++            if (jp->p < jp->end && (*jp->p == '+' || *jp->p == '-')) ++jp->p;
++            while (jp->p < jp->end && isdigit((unsigned char)*jp->p)) ++jp->p;
++        }
++        size_t nlen = (size_t)(jp->p - start);
++        if (nlen == 0 || (is_neg && nlen == 1) || nlen >= 64) return NULL;
++        char tmp[64]; memcpy(tmp, start, nlen); tmp[nlen] = '\0';
++        if (is_real) {
++            JsonNode *n = jnode_new(J_REAL); n->real_val = strtod(tmp, NULL);
++            n->int_val = (int64_t)n->real_val; n->uint_val = (uint64_t)n->real_val; return n;
++        } else if (is_neg) {
++            JsonNode *n = jnode_new(J_INT); n->int_val = strtoll(tmp, NULL, 10);
++            n->uint_val = (uint64_t)n->int_val; n->real_val = (double)n->int_val; return n;
++        } else {
++            JsonNode *n = jnode_new(J_UINT); n->uint_val = strtoull(tmp, NULL, 10);
++            n->int_val = (int64_t)n->uint_val; n->real_val = (double)n->uint_val; return n;
++        }
++    }
++    return NULL;
++}
++
++static ABI int32_t json_parse_str(GuestVal *out, const char *data, uint64_t size) {
++    if (!out || !data) return (int32_t)0x80F40001;
++    JP jp = { data, data + size };
++    JsonNode *n = jp_val(&jp, 0);
++    if (!n) return (int32_t)0x80F40002;
++    jnode_unref(out->n);
++    out->n = n;
++    return 0;
++}
++static ABI int32_t json_parse_cb(GuestVal *out, void *cb, void *user) {
++    if (!out || !cb) return (int32_t)0x80F40001;
++    JBuf b = {NULL, 0, 0};
++    jb_put(&b, "", 0);
++    char ch = 0;
++    for (;;) {
++        uint64_t args[2] = { (uint64_t)(uintptr_t)&ch, (uint64_t)(uintptr_t)user };
++        int32_t r = (int32_t)guest_cpu_call((uintptr_t)cb, 2, args);
++        if (r != 0) break;
++        jb_put(&b, &ch, 1);
++        if (b.len > (64 * 1024 * 1024)) break;
++    }
++    int32_t res = b.buf ? json_parse_str(out, b.buf, b.len) : (int32_t)0x80F40002;
++    free(b.buf);
++    return res;
++}
++
++static const RuntimeExport exports[] = {
++    {"_ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE", json_init_init},
++    {"_ZN3sce4Json11Initializer9terminateEv", json_init_term},
++    {"_ZN3sce4Json11InitializerC1Ev", json_init_ctor},
++    {"_ZN3sce4Json11InitializerD1Ev", json_init_dtor},
++    {"_ZN3sce4Json5Array5clearEv", json_arr_clear},
++    {"_ZN3sce4Json5Array8iteratorD1Ev", json_iter_dtor},
++    {"_ZN3sce4Json5Array8iteratorppEv", json_iter_inc},
++    {"_ZN3sce4Json5Array9push_backERKNS0_5ValueE", json_arr_push},
++    {"_ZN3sce4Json5ArrayC1ERKS1_", json_arr_copy},
++    {"_ZN3sce4Json5ArrayC1Ev", json_arr_ctor},
++    {"_ZN3sce4Json5ArrayD1Ev", json_arr_dtor},
++    {"_ZN3sce4Json5Value3setERKNS0_6ObjectE", json_val_set_obj},
++    {"_ZN3sce4Json5Value5clearEv", json_val_clear},
++    {"_ZN3sce4Json5Value9serializeERNS0_6StringE", json_val_serialize},
++    {"_ZN3sce4Json5ValueC1EPKc", json_val_ctor_cstr},
++    {"_ZN3sce4Json5ValueC1ERKNS0_5ArrayE", json_val_ctor_arr},
++    {"_ZN3sce4Json5ValueC1ERKNS0_6ObjectE", json_val_ctor_obj},
++    {"_ZN3sce4Json5ValueC1ERKNS0_6StringE", json_val_ctor_str},
++    {"_ZN3sce4Json5ValueC1Eb", json_val_ctor_bool},
++    {"_ZN3sce4Json5ValueC1El", json_val_ctor_long},
++    {"_ZN3sce4Json5ValueC1Em", json_val_ctor_ulong},
++    {"_ZN3sce4Json5ValueC1Ev", json_val_ctor},
++    {"_ZN3sce4Json5ValueD1Ev", json_val_dtor},
++    {"_ZN3sce4Json5ValueaSERKS1_", json_val_assign},
++    {"_ZN3sce4Json6Object5clearEv", json_obj_clear},
++    {"_ZN3sce4Json6ObjectC1ERKS1_", json_obj_copy},
++    {"_ZN3sce4Json6ObjectC1Ev", json_obj_ctor},
++    {"_ZN3sce4Json6ObjectD1Ev", json_obj_dtor},
++    {"_ZN3sce4Json6ObjectixERKNS0_6StringE", json_obj_index},
++    {"_ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5_", json_parse_cb},
++    {"_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm", json_parse_str},
++    {"_ZN3sce4Json6StringC1EPKc", json_str_ctor_cstr},
++    {"_ZN3sce4Json6StringC1Ev", json_str_ctor},
++    {"_ZN3sce4Json6StringD1Ev", json_str_dtor},
++    {"_ZNK3sce4Json5Array3endEv", json_arr_end},
++    {"_ZNK3sce4Json5Array4sizeEv", json_arr_size},
++    {"_ZNK3sce4Json5Array5beginEv", json_arr_begin},
++    {"_ZNK3sce4Json5Array5frontEv", json_arr_front},
++    {"_ZNK3sce4Json5Array8iteratordeEv", json_iter_deref},
++    {"_ZNK3sce4Json5Array8iteratorneERKS2_", json_iter_ne},
++    {"_ZNK3sce4Json5Array8iteratorptEv", json_iter_deref},
++    {"_ZNK3sce4Json5Value10getBooleanEv", json_val_bool},
++    {"_ZNK3sce4Json5Value10getIntegerEv", json_val_int},
++    {"_ZNK3sce4Json5Value11getUIntegerEv", json_val_uint},
++    {"_ZNK3sce4Json5Value5countEv", json_val_count},
++    {"_ZNK3sce4Json5Value7getTypeEv", json_val_type},
++    {"_ZNK3sce4Json5Value8getArrayEv", json_val_arr},
++    {"_ZNK3sce4Json5Value9getStringEv", json_val_str},
++    {"_ZNK3sce4Json5ValueixEPKc", json_val_index},
++    {"_ZNK3sce4Json6String5c_strEv", json_str_cstr},
++    {"_ZNK3sce4Json6String6lengthEv", json_str_len},
++};
++uintptr_t runtime_json_resolve(const char *name) { return RUNTIME_LOOKUP(exports, name); }
++#else
++uintptr_t runtime_json_resolve(const char *name) { (void)name; return 0; }
++#endif
+diff --git a/src/runtime_ngs2.c b/src/runtime_ngs2.c
+new file mode 100644
+--- /dev/null
++++ b/src/runtime_ngs2.c
+@@ -0,0 +1,1225 @@
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include "runtime.h"
++#include "third_party/LibAtrac9/C/src/libatrac9.h"
++
++#ifdef __x86_64__
++#define ABI __attribute__((sysv_abi))
++#else
++#define ABI
++#endif
++
++#define NGS2_MAX_SYSTEMS   8
++#define NGS2_MAX_RACKS     64
++#define NGS2_MAX_VOICES    1024
++#define NGS2_MAX_CH        8
++#define NGS2_MAX_PORTS     16
++#define NGS2_MAX_MATRICES  8
++#define NGS2_MAX_GRAIN     1024
++#define NGS2_INF_REPEATS   0xFFFFFFFFu
++
++#define NGS2_RACK_SAMPLER          0x1000u
++#define NGS2_RACK_SUBMIXER         0x2000u
++#define NGS2_RACK_REVERB           0x2001u
++#define NGS2_RACK_MASTERING        0x3000u
++#define NGS2_RACK_CUSTOM_SAMPLER   0x4001u
++#define NGS2_RACK_CUSTOM_SUBMIXER  0x4002u
++#define NGS2_RACK_CUSTOM_MASTERING 0x4003u
++
++#define NGS2_WF_PCM_I16L 0x12u
++#define NGS2_WF_PCM_I16B 0x13u
++#define NGS2_WF_PCM_I24L 0x14u
++#define NGS2_WF_PCM_I24B 0x15u
++#define NGS2_WF_PCM_I32L 0x16u
++#define NGS2_WF_PCM_I32B 0x17u
++#define NGS2_WF_PCM_F32L 0x18u
++#define NGS2_WF_PCM_F32B 0x19u
++#define NGS2_WF_VAG      0x20u
++#define NGS2_WF_HEVAG    0x21u
++#define NGS2_WF_ATRAC9   0x40u
++#define NGS2_WF_ATRAC9_2 0x42u
++
++typedef struct { void *buffer; size_t size; } Ngs2BufInfo;
++typedef struct { void *buffer; size_t size; uint32_t wf_type; uint32_t num_ch; } Ngs2RenderInfo;
++
++typedef struct {
++    size_t size;
++    char name[16];
++    uint32_t flags;
++    uint32_t max_grain;
++    uint32_t num_grain;
++    uint32_t sample_rate;
++} Ngs2SysOpt;
++
++typedef struct {
++    size_t size;
++    char name[16];
++    uint32_t flags;
++    uint32_t max_grain;
++    uint32_t max_voices;
++    uint32_t max_delay;
++    uint32_t max_matrices;
++    uint32_t max_ports;
++} Ngs2RackOpt;
++
++typedef struct {
++    uint16_t size;
++    int16_t next;
++    uint32_t id;
++} Ngs2ParamHdr;
++
++typedef struct {
++    uint32_t wf_type;
++    uint32_t num_ch;
++    uint32_t sample_rate;
++    uint32_t config_data;
++    uint32_t frame_offset;
++    uint32_t frame_margin;
++} Ngs2WfFormat;
++
++typedef struct {
++    uint32_t data_offset;
++    uint32_t data_size;
++    uint32_t num_repeats;
++    uint32_t num_skip_samples;
++    uint32_t num_samples;
++    uint32_t reserved;
++    uintptr_t user_data;
++} Ngs2WfBlock;
++
++typedef struct {
++    uint32_t state_flags;
++    float env_height;
++    float peak_height;
++    uint32_t reserved;
++    uint64_t num_decoded_samples;
++    uint64_t decoded_data_size;
++    uint64_t user_data;
++    const void *waveform_data;
++} Ngs2SamplerState;
++
++typedef struct Ngs2BlockNode {
++    const uint8_t *raw_data;
++    uint8_t *raw_copy;
++    uint32_t data_size;
++    float *decoded_pcm;
++    uint32_t num_frames;
++    uint32_t num_repeats;
++    double position;
++    uint32_t counted_frames;
++    uintptr_t user_data;
++    /* On-demand ATRAC9 streaming state */
++    int is_at9;
++    uint32_t byte_off;
++    uint32_t skip_init;
++    uint32_t skip_rem;
++    uint32_t samples_limit;
++    uint32_t frames_emitted;
++    int eof;
++    struct Ngs2BlockNode *next;
++} Ngs2BlockNode;
++
++typedef struct {
++    float volume;
++    int32_t matrix_id;
++    uint32_t delay_samples;
++    uint64_t dest_handle;
++    uint32_t dest_input_id;
++    int dest_vi;
++} Ngs2Port;
++
++typedef struct {
++    uint32_t num_levels;
++    float levels[NGS2_MAX_CH * NGS2_MAX_CH];
++} Ngs2Matrix;
++
++#define NGS2_MAX_BUS_BUFS 64
++
++typedef struct {
++    int used;
++    uint64_t handle;
++    int rack_idx;
++    uint32_t rack_id;
++    uint32_t voice_index;
++    uint32_t state_flags;
++    int setup;
++    int playing;
++    int paused;
++
++    /* Ports & matrices */
++    Ngs2Port ports[NGS2_MAX_PORTS];
++    Ngs2Matrix matrices[NGS2_MAX_MATRICES];
++
++    /* Sampler state */
++    Ngs2WfFormat fmt;
++    uint32_t sample_bytes;
++    uint32_t frame_bytes;
++    uint64_t num_decoded_samples;
++    const void *waveform_data;
++    uintptr_t last_user_data;
++    float pitch_ratio;
++    void *at9_handle;
++    uint8_t at9_cfg[4];
++    int at9_ch;
++    int at9_frame_samples;
++    int at9_superframe_size;
++    int at9_frames_in_sf;
++    int at9_frame_idx;
++    int at9_sf_remain;
++    float *at9_pcm;
++    int16_t *at9_tmp;
++    uint32_t at9_pcm_cap;
++    uint32_t at9_pcm_len;
++    double at9_pcm_pos;
++    int32_t vag_h1[NGS2_MAX_CH];
++    int32_t vag_h2[NGS2_MAX_CH];
++    Ngs2BlockNode *blk_head;
++    Ngs2BlockNode *blk_tail;
++
++    /* Bus / Mastering state */
++    uint32_t bus_ch;
++    uint32_t output_id;
++    int bus_buf_idx;
++    int topo_mark;
++} Ngs2Voice;
++
++typedef struct {
++    int used;
++    uint64_t handle;
++    int sys_idx;
++    uint32_t rack_id;
++    uint32_t max_voices;
++    uint32_t max_ports;
++    uint32_t max_matrices;
++    int voice_base;
++    int voice_count;
++} Ngs2Rack;
++
++typedef struct {
++    int used;
++    uint64_t handle;
++    uint32_t sample_rate;
++    uint32_t num_grain;
++} Ngs2System;
++
++static pthread_mutex_t g_ngs2_lock = PTHREAD_MUTEX_INITIALIZER;
++static Ngs2System g_sys[NGS2_MAX_SYSTEMS];
++static Ngs2Rack g_racks[NGS2_MAX_RACKS];
++static Ngs2Voice g_voices[NGS2_MAX_VOICES];
++static float g_bus_bufs[NGS2_MAX_BUS_BUFS][NGS2_MAX_GRAIN * NGS2_MAX_CH];
++static uint8_t g_bus_buf_used[NGS2_MAX_BUS_BUFS];
++static int g_voice_hi = 0;
++static uint64_t g_next_h = 0x2001;
++static uint32_t g_voice_gen = 1;
++
++static int alloc_bus_buf(void) {
++    for (int i = 0; i < NGS2_MAX_BUS_BUFS; ++i)
++        if (!g_bus_buf_used[i]) { g_bus_buf_used[i] = 1; return i; }
++    return -1;
++}
++
++static void free_bus_buf(int idx) {
++    if (idx >= 0 && idx < NGS2_MAX_BUS_BUFS) g_bus_buf_used[idx] = 0;
++}
++
++static int ngs2_trace_on(void) {
++    static int v = -1;
++    if (v < 0) v = getenv("BB_AUDIO_TRACE") != NULL;
++    return v;
++}
++
++static int find_sys(uint64_t h) {
++    for (int i = 0; i < NGS2_MAX_SYSTEMS; ++i)
++        if (g_sys[i].used && g_sys[i].handle == h) return i;
++    return -1;
++}
++
++static int find_rack(uint64_t h) {
++    for (int i = 0; i < NGS2_MAX_RACKS; ++i)
++        if (g_racks[i].used && g_racks[i].handle == h) return i;
++    return -1;
++}
++
++static int find_voice(uint64_t h) {
++    if ((h & 0xFFFF000000000000ULL) == 0x2000000000000000ULL) {
++        int vi = (int)(h & 0xFFFFu);
++        if (vi >= 0 && vi < NGS2_MAX_VOICES && g_voices[vi].used && g_voices[vi].handle == h)
++            return vi;
++        return -1;
++    }
++    for (int i = 0; i < g_voice_hi; ++i)
++        if (g_voices[i].used && g_voices[i].handle == h) return i;
++    return -1;
++}
++
++static int is_sampler_rack(uint32_t id) {
++    return id == NGS2_RACK_SAMPLER || id == NGS2_RACK_CUSTOM_SAMPLER;
++}
++
++static int is_bus_rack(uint32_t id) {
++    return id == NGS2_RACK_SUBMIXER || id == NGS2_RACK_REVERB || id == NGS2_RACK_CUSTOM_SUBMIXER;
++}
++
++static int is_mastering_rack(uint32_t id) {
++    return id == NGS2_RACK_MASTERING || id == NGS2_RACK_CUSTOM_MASTERING;
++}
++
++static void voice_clear_blocks(Ngs2Voice *v) {
++    Ngs2BlockNode *n = v->blk_head;
++    while (n) {
++        Ngs2BlockNode *nx = n->next;
++        free(n->decoded_pcm);
++        free(n->raw_copy);
++        free(n);
++        n = nx;
++    }
++    v->blk_head = v->blk_tail = NULL;
++    v->at9_pcm_len = 0;
++    v->at9_pcm_pos = 0.0;
++}
++
++static void voice_reset_ports(Ngs2Voice *v) {
++    for (int i = 0; i < NGS2_MAX_PORTS; ++i) {
++        v->ports[i].volume = 1.0f;
++        v->ports[i].matrix_id = -1;
++        v->ports[i].delay_samples = 0;
++        v->ports[i].dest_handle = 0;
++        v->ports[i].dest_input_id = 0;
++        v->ports[i].dest_vi = -1;
++    }
++    for (int i = 0; i < NGS2_MAX_MATRICES; ++i) {
++        v->matrices[i].num_levels = 0;
++    }
++}
++
++static void voice_reset(Ngs2Voice *v) {
++    voice_clear_blocks(v);
++    if (v->at9_handle) {
++        Atrac9ReleaseHandle(v->at9_handle);
++        v->at9_handle = NULL;
++    }
++    free(v->at9_pcm); v->at9_pcm = NULL;
++    free(v->at9_tmp); v->at9_tmp = NULL;
++    v->at9_pcm_cap = 0; v->at9_pcm_len = 0; v->at9_pcm_pos = 0.0;
++    if (v->bus_buf_idx >= 0) {
++        free_bus_buf(v->bus_buf_idx);
++        v->bus_buf_idx = -1;
++    }
++    v->setup = 0;
++    v->playing = 0;
++    v->paused = 0;
++    v->state_flags = 0;
++    v->pitch_ratio = 1.0f;
++    v->num_decoded_samples = 0;
++    v->waveform_data = NULL;
++    v->last_user_data = 0;
++    memset(&v->fmt, 0, sizeof(v->fmt));
++    memset(v->vag_h1, 0, sizeof(v->vag_h1));
++    memset(v->vag_h2, 0, sizeof(v->vag_h2));
++    v->bus_ch = 0;
++    v->output_id = 0;
++}
++
++static uint32_t wf_sample_bytes(uint32_t t) {
++    switch (t) {
++    case NGS2_WF_PCM_I16L: case NGS2_WF_PCM_I16B: return 2;
++    case NGS2_WF_PCM_I24L: case NGS2_WF_PCM_I24B: return 3;
++    default: return 4;
++    }
++}
++
++static float read_wf_sample(const uint8_t *s, uint32_t t) {
++    switch (t) {
++    case NGS2_WF_PCM_I16L: {
++        int16_t v; memcpy(&v, s, 2);
++        return (float)v * (1.0f / 32768.0f);
++    }
++    case NGS2_WF_PCM_I16B: {
++        int16_t v = (int16_t)((uint16_t)s[0] << 8 | s[1]);
++        return (float)v * (1.0f / 32768.0f);
++    }
++    case NGS2_WF_PCM_I24L: {
++        int32_t v = (int32_t)(s[0] | (s[1] << 8) | (s[2] << 16));
++        return (float)((v ^ 0x800000) - 0x800000) * (1.0f / 8388608.0f);
++    }
++    case NGS2_WF_PCM_I24B: {
++        int32_t v = (int32_t)(s[2] | (s[1] << 8) | (s[0] << 16));
++        return (float)((v ^ 0x800000) - 0x800000) * (1.0f / 8388608.0f);
++    }
++    case NGS2_WF_PCM_I32L: {
++        int32_t v; memcpy(&v, s, 4);
++        return (float)((double)v / 2147483648.0);
++    }
++    case NGS2_WF_PCM_I32B: {
++        int32_t v = (int32_t)((uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | s[3]);
++        return (float)((double)v / 2147483648.0);
++    }
++    case NGS2_WF_PCM_F32L: {
++        float v; memcpy(&v, s, 4); return v;
++    }
++    case NGS2_WF_PCM_F32B: {
++        uint32_t b = (uint32_t)s[0] << 24 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 8 | s[3];
++        float v; memcpy(&v, &b, 4); return v;
++    }
++    default: return 0.0f;
++    }
++}
++
++static const int32_t g_vag_f[5][2] = {{0,0},{60,0},{115,-52},{98,-55},{122,-60}};
++
++static int sampler_setup(Ngs2Voice *v, const Ngs2WfFormat *fmt) {
++    if (!fmt || fmt->sample_rate == 0) return (int)0x80900001;
++    uint32_t t = fmt->wf_type;
++    voice_reset(v);
++    voice_reset_ports(v);
++
++    if (t == NGS2_WF_ATRAC9 || t == NGS2_WF_ATRAC9_2) {
++        uint32_t cfg = fmt->config_data;
++        uint8_t cb[4];
++        memcpy(cb, &cfg, 4);
++        if (cb[0] != 0xFE && cb[3] == 0xFE) {
++            uint8_t tmp[4] = {cb[3], cb[2], cb[1], cb[0]};
++            memcpy(cb, tmp, 4);
++        }
++        void *h = Atrac9GetHandle();
++        if (!h || Atrac9InitDecoder(h, cb) != 0) {
++            if (h) Atrac9ReleaseHandle(h);
++            return (int)0x80900001;
++        }
++        Atrac9CodecInfo info;
++        memset(&info, 0, sizeof(info));
++        if (Atrac9GetCodecInfo(h, &info) != 0 || info.channels < 1 || info.frameSamples < 1) {
++            Atrac9ReleaseHandle(h);
++            return (int)0x80900001;
++        }
++        uint32_t ch = fmt->num_ch ? fmt->num_ch : (uint32_t)info.channels;
++        if (ch < 1 || ch > NGS2_MAX_CH) { Atrac9ReleaseHandle(h); return (int)0x80900001; }
++        v->fmt = *fmt;
++        v->fmt.num_ch = ch;
++        v->at9_handle = h;
++        memcpy(v->at9_cfg, cb, 4);
++        v->at9_ch = info.channels;
++        v->at9_frame_samples = info.frameSamples;
++        v->at9_superframe_size = info.superframeSize;
++        v->at9_frames_in_sf = info.framesInSuperframe > 0 ? info.framesInSuperframe : 1;
++        v->at9_frame_idx = 0;
++        v->at9_sf_remain = info.superframeSize;
++        v->at9_pcm_cap = (uint32_t)info.frameSamples * 2 + 16;
++        v->at9_pcm = (float *)calloc((size_t)v->at9_pcm_cap * ch, sizeof(float));
++        v->at9_tmp = (int16_t *)calloc((size_t)info.frameSamples * (size_t)info.channels, sizeof(int16_t));
++        v->at9_pcm_len = 0;
++        v->at9_pcm_pos = 0.0;
++        v->sample_bytes = 4;
++        v->frame_bytes = 4 * ch;
++        v->setup = 1;
++        v->state_flags = 1;
++        return 0;
++    }
++
++    if (fmt->num_ch < 1 || fmt->num_ch > NGS2_MAX_CH) return (int)0x80900001;
++    v->fmt = *fmt;
++    v->sample_bytes = (t == NGS2_WF_VAG || t == NGS2_WF_HEVAG) ? 4 : wf_sample_bytes(t);
++    v->frame_bytes = v->sample_bytes * fmt->num_ch;
++    v->setup = 1;
++    v->state_flags = 1;
++    return 0;
++}
++
++static uint64_t g_blocks_decoded = 0;
++static uint64_t g_add_us = 0;
++static uint64_t g_ren_us = 0;
++static uint64_t g_add_bytes = 0;
++
++static uint64_t ngs2_now_us(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000);
++}
++
++static int sampler_add_blocks(Ngs2Voice *v, const void *data, uint32_t flags,
++                              uint32_t num_blocks, const Ngs2WfBlock *blocks) {
++    uint64_t t0 = ngs2_now_us();
++    if (!v->setup) return (int)0x80900001;
++    /* PS4 NGS2: flags==0 replaces blocks, flags&1 appends to streaming queue */
++    if (!(flags & 1u) && v->blk_head) voice_clear_blocks(v);
++    if (num_blocks == 0) return 0;
++    if (!data || !blocks || num_blocks > 32) return (int)0x80900001;
++
++    v->waveform_data = data;
++    uint32_t t = v->fmt.wf_type;
++    uint32_t ch = v->fmt.num_ch;
++
++    for (uint32_t b = 0; b < num_blocks; ++b) {
++        const Ngs2WfBlock *blk = &blocks[b];
++        const uint8_t *src = (const uint8_t *)data + blk->data_offset;
++        Ngs2BlockNode *node = (Ngs2BlockNode *)calloc(1, sizeof(*node));
++        if (!node) return (int)0x80900001;
++        node->raw_data = src;
++        node->num_repeats = blk->num_repeats;
++        node->user_data = blk->user_data;
++
++        if ((t == NGS2_WF_ATRAC9 || t == NGS2_WF_ATRAC9_2) && v->at9_handle) {
++            /* On-demand streaming ATRAC9: copy compressed bytes (+64B zero tail) so guest unmap/OOB can never SIGSEGV */
++            node->is_at9 = 1;
++            node->data_size = blk->data_size;
++            if (blk->data_size > 0 && blk->data_size <= 8u * 1024u * 1024u) {
++                node->raw_copy = (uint8_t *)malloc((size_t)blk->data_size + 64u);
++                if (node->raw_copy) {
++                    memcpy(node->raw_copy, src, blk->data_size);
++                    memset(node->raw_copy + blk->data_size, 0, 64u);
++                    node->raw_data = node->raw_copy;
++                }
++            }
++            node->byte_off = 0;
++            node->skip_init = blk->num_skip_samples;
++            node->skip_rem = blk->num_skip_samples;
++            node->samples_limit = (blk->num_samples == 0 || blk->num_samples == NGS2_INF_REPEATS)
++                ? 0 : blk->num_samples;
++            node->frames_emitted = 0;
++            node->eof = (blk->data_size == 0 || !node->raw_copy);
++            g_blocks_decoded++;
++            g_add_bytes += blk->data_size;
++        } else if (t == NGS2_WF_VAG || t == NGS2_WF_HEVAG) {
++            uint32_t chunk = 16 * ch;
++            uint32_t nchunks = chunk ? blk->data_size / chunk : 0;
++            float *pcm = (float *)calloc((size_t)nchunks * 28 * ch + 1, sizeof(float));
++            uint32_t out_frames = 0;
++            if (pcm) {
++                int end_flag = 0;
++                for (uint32_t off = 0; off + chunk <= blk->data_size && !end_flag; off += chunk) {
++                    for (uint32_t c = 0; c < ch; ++c) {
++                        const uint8_t *fr = src + off + c * 16;
++                        uint8_t ps = fr[0], fl = fr[1];
++                        if (fl == 0x07) end_flag = 1;
++                        uint32_t sh = ps & 0x0F; if (sh > 12) sh = 9;
++                        uint32_t fi = (ps >> 4) & 0x0F; if (fi > 4) fi = 4;
++                        int32_t f0 = g_vag_f[fi][0], f1 = g_vag_f[fi][1];
++                        for (uint32_t i = 0; i < 14; ++i) {
++                            uint8_t by = fr[2 + i];
++                            for (uint32_t n = 0; n < 2; ++n) {
++                                uint8_t raw = n == 0 ? (by & 0x0F) : ((by >> 4) & 0x0F);
++                                int32_t nib = (int32_t)(int8_t)(raw << 4) >> 4;
++                                int32_t s = ((nib << 12) >> sh) + ((v->vag_h1[c] * f0 + v->vag_h2[c] * f1 + 32) >> 6);
++                                if (s < -32768) s = -32768; else if (s > 32767) s = 32767;
++                                v->vag_h2[c] = v->vag_h1[c]; v->vag_h1[c] = s;
++                                pcm[(size_t)(out_frames + i * 2 + n) * ch + c] = (float)s * (1.0f / 32768.0f);
++                            }
++                        }
++                    }
++                    out_frames += 28;
++                }
++            }
++            node->decoded_pcm = pcm;
++            uint32_t skip = blk->num_skip_samples < out_frames ? blk->num_skip_samples : out_frames;
++            uint32_t nf = (blk->num_samples == 0 || blk->num_samples == NGS2_INF_REPEATS)
++                ? out_frames
++                : ((uint64_t)skip + blk->num_samples < out_frames ? skip + blk->num_samples : out_frames);
++            node->num_frames = nf;
++            node->position = (double)skip;
++            node->counted_frames = skip;
++            g_blocks_decoded++;
++        } else {
++            uint32_t avail = v->frame_bytes ? blk->data_size / v->frame_bytes : 0;
++            uint32_t nf = (blk->num_samples == 0 || blk->num_samples == NGS2_INF_REPEATS)
++                ? avail : (blk->num_samples < avail ? blk->num_samples : avail);
++            uint32_t skip = blk->num_skip_samples < nf ? blk->num_skip_samples : nf;
++            node->num_frames = nf;
++            node->position = (double)skip;
++            node->counted_frames = skip;
++        }
++
++        if (v->blk_tail) v->blk_tail->next = node;
++        else v->blk_head = node;
++        v->blk_tail = node;
++    }
++    if (v->playing && v->blk_head) v->state_flags = 1;
++    g_add_us += ngs2_now_us() - t0;
++    return 0;
++}
++
++static void at9_decode_one_frame(Ngs2Voice *v, Ngs2BlockNode *blk) {
++    uint32_t ch = v->fmt.num_ch;
++    if (!v->at9_handle || !v->at9_pcm || !v->at9_tmp) { blk->eof = 1; return; }
++    /* Compact consumed samples from v->at9_pcm */
++    uint32_t consumed = (uint32_t)v->at9_pcm_pos;
++    if (consumed > 0) {
++        if (consumed < v->at9_pcm_len) {
++            uint32_t rem = v->at9_pcm_len - consumed;
++            memmove(v->at9_pcm, v->at9_pcm + (size_t)consumed * ch, (size_t)rem * ch * sizeof(float));
++            v->at9_pcm_len = rem;
++        } else {
++            v->at9_pcm_len = 0;
++        }
++        v->at9_pcm_pos -= (double)consumed;
++    }
++
++    uint32_t copy_ch = ch < (uint32_t)v->at9_ch ? ch : (uint32_t)v->at9_ch;
++    int guard = 0;
++    while (v->at9_pcm_len + (uint32_t)v->at9_frame_samples <= v->at9_pcm_cap && !blk->eof && guard++ < 16) {
++        if (blk->byte_off >= blk->data_size ||
++            (blk->samples_limit > 0 && blk->frames_emitted >= blk->samples_limit)) {
++            blk->eof = 1;
++            break;
++        }
++        int used = 0;
++        int st = Atrac9Decode(v->at9_handle, blk->raw_data + blk->byte_off, v->at9_tmp, &used);
++        if (st != 0 || used <= 0 || blk->byte_off + (uint32_t)used > blk->data_size) {
++            blk->eof = 1;
++            break;
++        }
++        blk->byte_off += (uint32_t)used;
++        v->at9_sf_remain -= used;
++        v->at9_frame_idx++;
++        if (v->at9_superframe_size > 0 && (v->at9_frame_idx % v->at9_frames_in_sf) == 0) {
++            if (v->at9_sf_remain > 0) {
++                uint32_t pad = (uint32_t)v->at9_sf_remain;
++                if (pad > blk->data_size - blk->byte_off) pad = blk->data_size - blk->byte_off;
++                blk->byte_off += pad;
++            }
++            v->at9_sf_remain = v->at9_superframe_size;
++            v->at9_frame_idx = 0;
++        }
++
++        uint32_t fs = (uint32_t)v->at9_frame_samples;
++        uint32_t skip = blk->skip_rem < fs ? blk->skip_rem : fs;
++        blk->skip_rem -= skip;
++        uint32_t avail = fs - skip;
++        if (blk->samples_limit > 0) {
++            uint32_t left = blk->samples_limit - blk->frames_emitted;
++            if (avail > left) avail = left;
++        }
++        if (avail > 0) {
++            float *dst = v->at9_pcm + (size_t)v->at9_pcm_len * ch;
++            if ((uint32_t)v->at9_ch == ch) {
++                const int16_t *src = v->at9_tmp + (size_t)skip * ch;
++                size_t n = (size_t)avail * ch;
++                for (size_t i = 0; i < n; ++i) dst[i] = (float)src[i] * (1.0f / 32768.0f);
++            } else {
++                memset(dst, 0, (size_t)avail * ch * sizeof(float));
++                for (uint32_t s = 0; s < avail; ++s)
++                    for (uint32_t c = 0; c < copy_ch; ++c)
++                        dst[(size_t)s * ch + c] = (float)v->at9_tmp[(size_t)(skip + s) * (size_t)v->at9_ch + c] * (1.0f / 32768.0f);
++            }
++            v->at9_pcm_len += avail;
++            blk->frames_emitted += avail;
++            break; /* decoded enough for at least one frame */
++        }
++    }
++}
++
++static void sampler_render(Ngs2Voice *v, float *out, uint32_t grain, uint32_t sys_rate) {
++    uint32_t ch = v->fmt.num_ch;
++    memset(out, 0, (size_t)grain * ch * sizeof(float));
++    if (!v->setup || !v->playing || v->paused || sys_rate == 0 || ch == 0) return;
++
++    double step = ((double)v->fmt.sample_rate / (double)sys_rate) * (double)v->pitch_ratio;
++    uint32_t t = v->fmt.wf_type;
++
++    for (uint32_t f = 0; f < grain; ++f) {
++        while (v->blk_head) {
++            Ngs2BlockNode *blk = v->blk_head;
++            if (blk->is_at9) {
++                if ((uint32_t)v->at9_pcm_pos + 1 >= v->at9_pcm_len && !blk->eof)
++                    at9_decode_one_frame(v, blk);
++                if ((uint32_t)v->at9_pcm_pos < v->at9_pcm_len)
++                    break;
++                /* Block exhausted */
++                if (blk->frames_emitted > 0 && (blk->num_repeats == NGS2_INF_REPEATS || blk->num_repeats > 0)) {
++                    if (blk->num_repeats != NGS2_INF_REPEATS) blk->num_repeats--;
++                    blk->byte_off = 0;
++                    blk->skip_rem = blk->skip_init;
++                    blk->frames_emitted = 0;
++                    blk->eof = 0;
++                    v->at9_frame_idx = 0;
++                    v->at9_sf_remain = v->at9_superframe_size;
++                    Atrac9InitDecoder(v->at9_handle, v->at9_cfg);
++                    v->at9_pcm_len = 0;
++                    v->at9_pcm_pos = 0.0;
++                    continue;
++                }
++                v->blk_head = blk->next;
++                if (!v->blk_head) v->blk_tail = NULL;
++                free(blk->decoded_pcm);
++                free(blk->raw_copy);
++                free(blk);
++                v->at9_frame_idx = 0;
++                v->at9_sf_remain = v->at9_superframe_size;
++                v->at9_pcm_len = 0;
++                v->at9_pcm_pos = 0.0;
++                continue;
++            }
++            if (blk->position < (double)blk->num_frames) break;
++            double carry = blk->position - (double)blk->num_frames;
++            if (blk->num_frames > 0 && (blk->num_repeats == NGS2_INF_REPEATS || blk->num_repeats > 0)) {
++                if (blk->num_repeats != NGS2_INF_REPEATS) blk->num_repeats--;
++                blk->position = carry;
++                blk->counted_frames = 0;
++            } else {
++                v->blk_head = blk->next;
++                if (!v->blk_head) v->blk_tail = NULL;
++                free(blk->decoded_pcm);
++                free(blk);
++                if (v->blk_head) v->blk_head->position += carry;
++            }
++        }
++        if (!v->blk_head) {
++            v->state_flags = 0;
++            break;
++        }
++
++        Ngs2BlockNode *blk = v->blk_head;
++        v->last_user_data = blk->user_data;
++
++        if (blk->is_at9) {
++            uint32_t idx = (uint32_t)v->at9_pcm_pos;
++            float frac = (float)(v->at9_pcm_pos - (double)idx);
++            int has_next = (idx + 1 < v->at9_pcm_len);
++            size_t base = (size_t)idx * ch;
++            size_t nbase = (size_t)(idx + 1) * ch;
++            for (uint32_t c = 0; c < ch; ++c) {
++                float a = v->at9_pcm[base + c];
++                float b = has_next ? v->at9_pcm[nbase + c] : a;
++                out[(size_t)f * ch + c] = a + (b - a) * frac;
++            }
++            double prev = v->at9_pcm_pos;
++            v->at9_pcm_pos += step;
++            uint32_t adv = (uint32_t)v->at9_pcm_pos - (uint32_t)prev;
++            v->num_decoded_samples += adv;
++            continue;
++        }
++
++        uint32_t idx = (uint32_t)blk->position;
++        float frac = (float)(blk->position - (double)idx);
++        int has_next = (idx + 1 < blk->num_frames);
++
++        if (blk->decoded_pcm) {
++            size_t base = (size_t)idx * ch;
++            size_t nbase = (size_t)(idx + 1) * ch;
++            for (uint32_t c = 0; c < ch; ++c) {
++                float a = blk->decoded_pcm[base + c];
++                float b = has_next ? blk->decoded_pcm[nbase + c] : a;
++                out[(size_t)f * ch + c] = a + (b - a) * frac;
++            }
++        } else if (blk->raw_data) {
++            const uint8_t *cur = blk->raw_data + (size_t)idx * v->frame_bytes;
++            for (uint32_t c = 0; c < ch; ++c) {
++                float a = read_wf_sample(cur + c * v->sample_bytes, t);
++                float b = has_next ? read_wf_sample(cur + v->frame_bytes + c * v->sample_bytes, t) : a;
++                out[(size_t)f * ch + c] = a + (b - a) * frac;
++            }
++        }
++
++        blk->position += step;
++        uint32_t reached = (uint32_t)blk->position;
++        if (reached > blk->num_frames) reached = blk->num_frames;
++        if (reached > blk->counted_frames) {
++            v->num_decoded_samples += (uint64_t)(reached - blk->counted_frames);
++            blk->counted_frames = reached;
++        }
++    }
++}
++
++static void mix_channels(const float *src, uint32_t sc, float *dst, uint32_t dc,
++                         uint32_t grain, float vol) {
++    if (sc == 0 || dc == 0 || vol == 0.0f) return;
++    for (uint32_t f = 0; f < grain; ++f) {
++        const float *in = src + (size_t)f * sc;
++        float *out = dst + (size_t)f * dc;
++        if (sc == dc) {
++            for (uint32_t c = 0; c < dc; ++c) out[c] += in[c] * vol;
++        } else if (sc == 1) {
++            out[0] += in[0] * vol;
++            if (dc > 1) out[1] += in[0] * vol;
++        } else if (dc == 1) {
++            out[0] += (in[0] + in[1]) * 0.5f * vol;
++        } else {
++            uint32_t m = sc < dc ? sc : dc;
++            for (uint32_t c = 0; c < m; ++c) out[c] += in[c] * vol;
++        }
++    }
++}
++
++static void mix_into_bus(const Ngs2Voice *src_v, const float *src, uint32_t sc, uint32_t grain) {
++    for (int p = 0; p < NGS2_MAX_PORTS; ++p) {
++        const Ngs2Port *port = &src_v->ports[p];
++        int di = port->dest_vi;
++        if (di < 0 || di >= g_voice_hi || !g_voices[di].used || g_voices[di].handle != port->dest_handle)
++            continue;
++        Ngs2Voice *dst_v = &g_voices[di];
++        if (!dst_v->setup || !dst_v->playing || dst_v->bus_ch == 0 || dst_v->bus_buf_idx < 0) continue;
++        float *dst_buf = g_bus_bufs[dst_v->bus_buf_idx];
++        uint32_t dc = dst_v->bus_ch;
++        float vol = port->volume;
++        if (port->matrix_id >= 0 && port->matrix_id < NGS2_MAX_MATRICES &&
++            src_v->matrices[port->matrix_id].num_levels == sc * dc) {
++            const float *mat = src_v->matrices[port->matrix_id].levels;
++            for (uint32_t f = 0; f < grain; ++f) {
++                const float *in = src + (size_t)f * sc;
++                float *out = dst_buf + (size_t)f * dc;
++                for (uint32_t ic = 0; ic < sc; ++ic) {
++                    float s = in[ic] * vol;
++                    for (uint32_t oc = 0; oc < dc; ++oc) {
++                        out[oc] += s * mat[oc * sc + ic];
++                    }
++                }
++            }
++        } else {
++            mix_channels(src, sc, dst_buf, dc, grain, vol);
++        }
++    }
++}
++
++static void topo_visit(int vi, int *order, int *count, int sys_idx) {
++    Ngs2Voice *v = &g_voices[vi];
++    if (v->topo_mark) return;
++    v->topo_mark = 1; /* visiting */
++    for (int p = 0; p < NGS2_MAX_PORTS; ++p) {
++        int di = v->ports[p].dest_vi;
++        if (di >= 0 && di < g_voice_hi && g_voices[di].used &&
++            g_voices[di].handle == v->ports[p].dest_handle &&
++            is_bus_rack(g_voices[di].rack_id) &&
++            g_racks[g_voices[di].rack_idx].sys_idx == sys_idx) {
++            topo_visit(di, order, count, sys_idx);
++        }
++    }
++    v->topo_mark = 2;
++    order[(*count)++] = vi;
++}
++
++static void convert_output(const float *src, void *dst, uint32_t wf_type, size_t nsamples) {
++    if (wf_type == NGS2_WF_PCM_F32L) {
++        memcpy(dst, src, nsamples * sizeof(float));
++    } else if (wf_type == NGS2_WF_PCM_I16L) {
++        int16_t *d = (int16_t *)dst;
++        for (size_t i = 0; i < nsamples; ++i) {
++            float x = src[i];
++            if (x > 1.0f) x = 1.0f; else if (x < -1.0f) x = -1.0f;
++            d[i] = (int16_t)lrintf(x * 32767.0f);
++        }
++    } else {
++        memset(dst, 0, nsamples * wf_sample_bytes(wf_type));
++    }
++}
++
++/* ---- Exported PS4 libSceNgs2 entry points ---- */
++
++ABI int32_t ngs2_sys_query_size(const void *opt, Ngs2BufInfo *info) {
++    (void)opt;
++    if (!info) return (int32_t)0x80900001;
++    info->size = 65536;
++    return 0;
++}
++
++ABI int32_t ngs2_sys_create(const void *opt_p, const Ngs2BufInfo *info, uint64_t *handle) {
++    (void)info;
++    if (!handle) return (int32_t)0x80900001;
++    pthread_mutex_lock(&g_ngs2_lock);
++    int idx = -1;
++    for (int i = 0; i < NGS2_MAX_SYSTEMS; ++i)
++        if (!g_sys[i].used) { idx = i; break; }
++    if (idx < 0) { pthread_mutex_unlock(&g_ngs2_lock); return (int32_t)0x80900001; }
++    g_sys[idx].used = 1;
++    g_sys[idx].handle = g_next_h++;
++    g_sys[idx].sample_rate = 48000;
++    g_sys[idx].num_grain = 256;
++    if (opt_p) {
++        const Ngs2SysOpt *opt = (const Ngs2SysOpt *)opt_p;
++        if (opt->sample_rate >= 8000 && opt->sample_rate <= 192000) g_sys[idx].sample_rate = opt->sample_rate;
++        if (opt->num_grain >= 64 && opt->num_grain <= NGS2_MAX_GRAIN) g_sys[idx].num_grain = opt->num_grain;
++    }
++    *handle = g_sys[idx].handle;
++    if (ngs2_trace_on())
++        fprintf(stderr, "NGS2 sys_create h=0x%llx rate=%u grain=%u\n",
++                (unsigned long long)*handle, g_sys[idx].sample_rate, g_sys[idx].num_grain);
++    pthread_mutex_unlock(&g_ngs2_lock);
++    return 0;
++}
++
++ABI int32_t ngs2_sys_destroy(uint64_t handle, Ngs2BufInfo *info) {
++    pthread_mutex_lock(&g_ngs2_lock);
++    int si = find_sys(handle);
++    if (si >= 0) {
++        for (int r = 0; r < NGS2_MAX_RACKS; ++r) {
++            if (g_racks[r].used && g_racks[r].sys_idx == si) {
++                for (int v = 0; v < NGS2_MAX_VOICES; ++v)
++                    if (g_voices[v].used && g_voices[v].rack_idx == r) {
++                        voice_reset(&g_voices[v]);
++                        g_voices[v].used = 0;
++                    }
++                g_racks[r].used = 0;
++            }
++        }
++        g_sys[si].used = 0;
++    }
++    pthread_mutex_unlock(&g_ngs2_lock);
++    if (info) memset(info, 0, sizeof(*info));
++    return 0;
++}
++
++ABI int32_t ngs2_rack_query_size(uint32_t rack_id, const void *opt, Ngs2BufInfo *info) {
++    (void)rack_id; (void)opt;
++    if (!info) return (int32_t)0x80900001;
++    info->size = 65536;
++    return 0;
++}
++
++ABI int32_t ngs2_rack_create(uint64_t sys, uint32_t rack_id, const void *opt_p,
++                             const Ngs2BufInfo *info, uint64_t *handle) {
++    (void)info;
++    if (!handle) return (int32_t)0x80900001;
++    pthread_mutex_lock(&g_ngs2_lock);
++    int si = find_sys(sys);
++    int ri = -1;
++    for (int i = 0; i < NGS2_MAX_RACKS; ++i)
++        if (!g_racks[i].used) { ri = i; break; }
++    if (si < 0 || ri < 0) { pthread_mutex_unlock(&g_ngs2_lock); return (int32_t)0x80900001; }
++
++    uint32_t max_v = 64;
++    if (opt_p) {
++        const Ngs2RackOpt *opt = (const Ngs2RackOpt *)opt_p;
++        if (opt->max_voices > 0 && opt->max_voices <= 256) max_v = opt->max_voices;
++    }
++    g_racks[ri].used = 1;
++    g_racks[ri].handle = g_next_h++;
++    g_racks[ri].sys_idx = si;
++    g_racks[ri].rack_id = rack_id;
++    g_racks[ri].max_voices = max_v;
++    g_racks[ri].voice_base = -1;
++    g_racks[ri].voice_count = 0;
++    *handle = g_racks[ri].handle;
++    if (ngs2_trace_on())
++        fprintf(stderr, "NGS2 rack_create sys=0x%llx id=0x%x max_v=%u h=0x%llx\n",
++                (unsigned long long)sys, rack_id, max_v, (unsigned long long)*handle);
++    pthread_mutex_unlock(&g_ngs2_lock);
++    return 0;
++}
++
++ABI int32_t ngs2_rack_destroy(uint64_t rack, Ngs2BufInfo *info) {
++    pthread_mutex_lock(&g_ngs2_lock);
++    int ri = find_rack(rack);
++    if (ri >= 0) {
++        for (int v = 0; v < NGS2_MAX_VOICES; ++v)
++            if (g_voices[v].used && g_voices[v].rack_idx == ri) {
++                voice_reset(&g_voices[v]);
++                g_voices[v].used = 0;
++            }
++        g_racks[ri].used = 0;
++    }
++    pthread_mutex_unlock(&g_ngs2_lock);
++    if (info) memset(info, 0, sizeof(*info));
++    return 0;
++}
++
++ABI int32_t ngs2_rack_get_voice(uint64_t rack, uint32_t index, uint64_t *handle) {
++    if (!handle) return (int32_t)0x80900001;
++    pthread_mutex_lock(&g_ngs2_lock);
++    int ri = find_rack(rack);
++    if (ri < 0) { pthread_mutex_unlock(&g_ngs2_lock); return (int32_t)0x80900001; }
++
++    /* Reuse existing voice for (ri, index) if already allocated */
++    for (int i = 0; i < g_voice_hi; ++i) {
++        if (g_voices[i].used && g_voices[i].rack_idx == ri && g_voices[i].voice_index == index) {
++            *handle = g_voices[i].handle;
++            pthread_mutex_unlock(&g_ngs2_lock);
++            return 0;
++        }
++    }
++    int vi = -1;
++    for (int i = 0; i < NGS2_MAX_VOICES; ++i)
++        if (!g_voices[i].used) { vi = i; break; }
++    if (vi < 0) { pthread_mutex_unlock(&g_ngs2_lock); return (int32_t)0x80900001; }
++    if (vi + 1 > g_voice_hi) g_voice_hi = vi + 1;
++
++    memset(&g_voices[vi], 0, sizeof(g_voices[vi]));
++    g_voices[vi].used = 1;
++    g_voices[vi].handle = 0x2000000000000000ULL | ((uint64_t)(g_voice_gen++) << 16) | (uint64_t)vi;
++    g_voices[vi].rack_idx = ri;
++    g_voices[vi].rack_id = g_racks[ri].rack_id;
++    g_voices[vi].voice_index = index;
++    g_voices[vi].pitch_ratio = 1.0f;
++    g_voices[vi].bus_buf_idx = -1;
++    voice_reset_ports(&g_voices[vi]);
++    *handle = g_voices[vi].handle;
++    pthread_mutex_unlock(&g_ngs2_lock);
++    return 0;
++}
++
++static void apply_one_param(Ngs2Voice *v, const uint8_t *p) {
++    uint16_t sz = *(const uint16_t *)p;
++    uint32_t id = *(const uint32_t *)(p + 4);
++    const uint8_t *body = p + 8;
++
++    switch (id) {
++    case 1: { /* MatrixLevels */
++        if (sz < 24) break;
++        uint32_t mid = *(const uint32_t *)(body + 0);
++        uint32_t nlv = *(const uint32_t *)(body + 4);
++        const float *lv = *(const float *const *)(body + 8);
++        if (mid < NGS2_MAX_MATRICES && lv && nlv > 0 && nlv <= NGS2_MAX_CH * NGS2_MAX_CH) {
++            v->matrices[mid].num_levels = nlv;
++            memcpy(v->matrices[mid].levels, lv, nlv * sizeof(float));
++        }
++        break;
++    }
++    case 2: { /* PortVolume */
++        if (sz < 16) break;
++        uint32_t port = *(const uint32_t *)(body + 0);
++        float vol = *(const float *)(body + 4);
++        if (port < NGS2_MAX_PORTS && isfinite(vol)) {
++            if (vol < -4.0f) vol = -4.0f; else if (vol > 4.0f) vol = 4.0f;
++            v->ports[port].volume = vol;
++        }
++        break;
++    }
++    case 3: { /* PortMatrix */
++        if (sz < 16) break;
++        uint32_t port = *(const uint32_t *)(body + 0);
++        int32_t mid = *(const int32_t *)(body + 4);
++        if (port < NGS2_MAX_PORTS) v->ports[port].matrix_id = mid;
++        break;
++    }
++    case 4: { /* PortDelay */
++        if (sz < 16) break;
++        uint32_t port = *(const uint32_t *)(body + 0);
++        uint32_t d = *(const uint32_t *)(body + 4);
++        if (port < NGS2_MAX_PORTS) v->ports[port].delay_samples = d;
++        break;
++    }
++    case 5: { /* Patch */
++        if (sz < 24) break;
++        uint32_t port = *(const uint32_t *)(body + 0);
++        uint32_t din = *(const uint32_t *)(body + 4);
++        uint64_t dst = *(const uint64_t *)(body + 8);
++        if (port < NGS2_MAX_PORTS) {
++            v->ports[port].dest_handle = dst;
++            v->ports[port].dest_input_id = din;
++            v->ports[port].dest_vi = dst ? find_voice(dst) : -1;
++        }
++        break;
++    }
++    case 6: { /* Event */
++        if (sz < 12) break;
++        uint32_t ev = *(const uint32_t *)(body + 0);
++        if (ev == 0) { /* Play */
++            v->playing = 1; v->paused = 0; v->state_flags = 1;
++        } else if (ev == 1 || ev == 2) { /* Stop / StopImmediately */
++            v->playing = 0; v->paused = 0; v->state_flags = 0;
++            if (is_sampler_rack(v->rack_id)) voice_clear_blocks(v);
++        } else if (ev == 3) { /* Kill */
++            voice_reset(v);
++            voice_reset_ports(v);
++        } else if (ev == 4) { /* Pause */
++            if (is_sampler_rack(v->rack_id)) v->paused = 1;
++            else v->playing = 0;
++        } else if (ev == 5) { /* Resume */
++            if (is_sampler_rack(v->rack_id)) v->paused = 0;
++            else v->playing = 1;
++        }
++        break;
++    }
++    case 0x10000000u: { /* SamplerSetup */
++        if (sz >= 32) {
++            const Ngs2WfFormat *fmt = (const Ngs2WfFormat *)body;
++            sampler_setup(v, fmt);
++        }
++        break;
++    }
++    case 0x10000001u: { /* SamplerWaveformBlocks */
++        if (sz >= 32) {
++            const void *data = *(const void *const *)(body + 0);
++            uint32_t fl = *(const uint32_t *)(body + 8);
++            uint32_t nb = *(const uint32_t *)(body + 12);
++            const Ngs2WfBlock *blks = *(const Ngs2WfBlock *const *)(body + 16);
++            sampler_add_blocks(v, data, fl, nb, blks);
++        }
++        break;
++    }
++    case 0x10000005u: { /* SamplerPitch */
++        if (sz >= 12) {
++            float r = *(const float *)(body + 0);
++            if (isfinite(r) && r > 0.0f) {
++                if (r < 0.0625f) r = 0.0625f; else if (r > 16.0f) r = 16.0f;
++                v->pitch_ratio = r;
++            }
++        }
++        break;
++    }
++    case 0x20000000u: /* SubmixerSetup / ReverbSetup */
++    case 0x40020000u: /* CustomSubmixerSetup */
++    case 0x30000000u: /* MasteringSetup */
++    {
++        if (sz >= 12) {
++            uint32_t ch = *(const uint32_t *)(body + 0);
++            if (ch < 1 || ch > NGS2_MAX_CH) ch = 8;
++            if (v->bus_buf_idx < 0) v->bus_buf_idx = alloc_bus_buf();
++            v->bus_ch = ch;
++            v->setup = (v->bus_buf_idx >= 0);
++            v->state_flags = 1;
++            if (!is_mastering_rack(v->rack_id)) voice_reset_ports(v);
++        }
++        break;
++    }
++    case 0x30000005u: { /* MasteringOutput */
++        if (sz >= 12) {
++            v->output_id = *(const uint32_t *)(body + 0);
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++ABI int32_t ngs2_voice_control(uint64_t voice, const void *param) {
++    if (!param) return 0;
++    pthread_mutex_lock(&g_ngs2_lock);
++    int vi = find_voice(voice);
++    if (vi >= 0) {
++        const uint8_t *p = (const uint8_t *)param;
++        for (int step = 0; step < 64; ++step) {
++            uint16_t sz = *(const uint16_t *)p;
++            int16_t nxt = *(const int16_t *)(p + 2);
++            if (sz < 8) break;
++            apply_one_param(&g_voices[vi], p);
++            if (nxt == 0) break;
++            p += nxt;
++        }
++    }
++    pthread_mutex_unlock(&g_ngs2_lock);
++    return 0;
++}
++
++ABI int32_t ngs2_voice_state(uint64_t voice, void *state, size_t size) {
++    if (!state || size == 0 || size > 4096) return 0;
++    memset(state, 0, size);
++    pthread_mutex_lock(&g_ngs2_lock);
++    int vi = find_voice(voice);
++    if (vi >= 0) {
++        Ngs2Voice *v = &g_voices[vi];
++        if (size >= 4) *(uint32_t *)state = v->state_flags;
++        if (is_sampler_rack(v->rack_id) && size >= sizeof(Ngs2SamplerState)) {
++            Ngs2SamplerState *ss = (Ngs2SamplerState *)state;
++            ss->state_flags = v->state_flags;
++            ss->num_decoded_samples = v->num_decoded_samples;
++            ss->decoded_data_size = v->num_decoded_samples * v->frame_bytes;
++            ss->user_data = v->last_user_data;
++            ss->waveform_data = v->waveform_data;
++        }
++    }
++    pthread_mutex_unlock(&g_ngs2_lock);
++    return 0;
++}
++
++ABI int32_t ngs2_voice_state_flags(uint64_t voice, uint32_t *flags) {
++    if (!flags) return 0;
++    pthread_mutex_lock(&g_ngs2_lock);
++    int vi = find_voice(voice);
++    *flags = (vi >= 0) ? g_voices[vi].state_flags : 0;
++    pthread_mutex_unlock(&g_ngs2_lock);
++    return 0;
++}
++
++ABI int32_t ngs2_sys_render(uint64_t handle, const Ngs2RenderInfo *info, uint32_t num) {
++    if (!info || num == 0) return 0;
++    uint64_t rt0 = ngs2_now_us();
++    pthread_mutex_lock(&g_ngs2_lock);
++    int si = find_sys(handle);
++    if (si < 0) {
++        for (uint32_t i = 0; i < num; ++i)
++            if (info[i].buffer && info[i].size && info[i].size <= 0x100000)
++                memset(info[i].buffer, 0, info[i].size);
++        pthread_mutex_unlock(&g_ngs2_lock);
++        return 0;
++    }
++
++    uint32_t grain = g_sys[si].num_grain;
++    if (info[0].num_ch > 0 && info[0].size > 0) {
++        uint32_t sb = wf_sample_bytes(info[0].wf_type);
++        uint32_t g = (uint32_t)(info[0].size / ((size_t)info[0].num_ch * sb));
++        if (g >= 64 && g <= NGS2_MAX_GRAIN) grain = g;
++    }
++    uint32_t sys_rate = g_sys[si].sample_rate;
++
++    /* 1. Clear all bus & mastering accumulators */
++    for (int i = 0; i < g_voice_hi; ++i) {
++        if (!g_voices[i].used || g_racks[g_voices[i].rack_idx].sys_idx != si) continue;
++        if (is_bus_rack(g_voices[i].rack_id) || is_mastering_rack(g_voices[i].rack_id)) {
++            if (g_voices[i].setup && g_voices[i].bus_ch > 0 && g_voices[i].bus_buf_idx >= 0)
++                memset(g_bus_bufs[g_voices[i].bus_buf_idx], 0, (size_t)grain * g_voices[i].bus_ch * sizeof(float));
++            g_voices[i].topo_mark = 0;
++        }
++    }
++
++    /* 2. Render all active Sampler voices and mix into patched destinations */
++    float tmp_out[NGS2_MAX_GRAIN * NGS2_MAX_CH];
++    uint32_t active_samplers = 0;
++    for (int i = 0; i < g_voice_hi; ++i) {
++        Ngs2Voice *v = &g_voices[i];
++        if (!v->used || g_racks[v->rack_idx].sys_idx != si) continue;
++        if (!is_sampler_rack(v->rack_id)) continue;
++        if (!v->setup || !v->playing || v->paused || !v->blk_head) continue;
++        active_samplers++;
++        sampler_render(v, tmp_out, grain, sys_rate);
++        mix_into_bus(v, tmp_out, v->fmt.num_ch, grain);
++    }
++
++    /* 3. Topological DFS over all bus voices (sources before sinks) */
++    int order[NGS2_MAX_BUS_BUFS * 2];
++    int ocount = 0;
++    for (int i = 0; i < g_voice_hi; ++i) {
++        Ngs2Voice *v = &g_voices[i];
++        if (!v->used || g_racks[v->rack_idx].sys_idx != si) continue;
++        if (is_bus_rack(v->rack_id) && !v->topo_mark && ocount < (int)(sizeof(order)/sizeof(order[0])))
++            topo_visit(i, order, &ocount, si);
++    }
++    /* Post-order has sinks first, so iterate in reverse: sources -> sinks */
++    for (int k = ocount - 1; k >= 0; --k) {
++        Ngs2Voice *v = &g_voices[order[k]];
++        if (!v->setup || !v->playing || v->bus_ch == 0 || v->bus_buf_idx < 0) continue;
++        mix_into_bus(v, g_bus_bufs[v->bus_buf_idx], v->bus_ch, grain);
++    }
++
++    /* 4. Mix Mastering voices into output buffers */
++    float mix_out[NGS2_MAX_GRAIN * NGS2_MAX_CH];
++    float peak = 0.0f;
++    for (uint32_t bi = 0; bi < num; ++bi) {
++        if (!info[bi].buffer || !info[bi].size || info[bi].num_ch == 0 || info[bi].num_ch > NGS2_MAX_CH)
++            continue;
++        uint32_t out_ch = info[bi].num_ch;
++        memset(mix_out, 0, (size_t)grain * out_ch * sizeof(float));
++        for (int i = 0; i < g_voice_hi; ++i) {
++            Ngs2Voice *v = &g_voices[i];
++            if (!v->used || g_racks[v->rack_idx].sys_idx != si) continue;
++            if (!is_mastering_rack(v->rack_id)) continue;
++            if (!v->setup || !v->playing || v->output_id != bi || v->bus_buf_idx < 0) continue;
++            mix_channels(g_bus_bufs[v->bus_buf_idx], v->bus_ch, mix_out, out_ch, grain, 1.0f);
++        }
++        size_t ns = (size_t)grain * out_ch;
++        for (size_t s = 0; s < ns; ++s) {
++            float a = fabsf(mix_out[s]);
++            if (a > peak) peak = a;
++        }
++        convert_output(mix_out, info[bi].buffer, info[bi].wf_type, ns);
++    }
++
++    static uint64_t rcount = 0;
++    rcount++;
++    g_ren_us += ngs2_now_us() - rt0;
++    if (ngs2_trace_on() && (rcount <= 5 || (rcount % 500) == 0)) {
++        fprintf(stderr, "NGS2 render #%llu samplers=%u blocks=%llu bytes=%llu add_ms=%.1f ren_ms=%.1f peak=%.4f\n",
++                (unsigned long long)rcount, active_samplers,
++                (unsigned long long)g_blocks_decoded, (unsigned long long)g_add_bytes,
++                g_add_us / 1000.0, g_ren_us / 1000.0, peak);
++        g_add_us = 0; g_ren_us = 0; g_add_bytes = 0;
++    }
++
++    pthread_mutex_unlock(&g_ngs2_lock);
++    return 0;
++}

@@ -54,3 +54,23 @@ local.properties
 __pycache__/
 .DS_Store
 Thumbs.db
+# Local signing, captures and generated dependencies
+*.password
+*.p12
+*.pk8
+*.der
+*.idsig
+*.pyc
+*.a
+*.zip
+*.tar
+*.ppm
+*.spvasm
+*.spv.*
+*.sav
+sop_import_names.inc
+input/
+seed/
+private/
+saves/
+/experiments/pool/
