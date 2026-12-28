@@ -2,11 +2,18 @@
 
 An unofficial research project adapting the PS4 version of **Stranger of Paradise: Final Fantasy Origin** to ARM64 Android. The prototype uses ahead-of-time x86-64 translation, a PS4 runtime and a Vulkan renderer.
 
-[Watch the Tiamat fight · 15 seconds · 720p MP4](https://raw.githubusercontent.com/Lucasavelar90/stranger-of-paradise-recomp/main/media/tiamat-720p.mp4) · [Development release](https://github.com/Lucasavelar90/stranger-of-paradise-recomp/releases/tag/v0.2.0-dev.1) · [Build instructions](BUILD.md) · [Contribute](CONTRIBUTING.md)
+[Measurements](bench/FPS6.md) · [Controller Lab](https://github.com/Lucasavelar90/stranger-of-paradise-recomp/releases/tag/v0.2.0-dev.1) · [Build](BUILD.md) · [Contribute](CONTRIBUTING.md)
 
-[![Tiamat combat on the Galaxy S25 Ultra. Select the image to open the video.](media/tiamat-720p.png)](https://raw.githubusercontent.com/Lucasavelar90/stranger-of-paradise-recomp/main/media/tiamat-720p.mp4)
+## December 28, 2026 · FPS6 on Galaxy S25 Ultra
 
-*Galaxy S25 Ultra, internal CUSA29578 v1.00 build, 27 December 2026. Real-time capture with scripted input, no audio or touch overlay. [Browse the original MP4](media/tiamat-720p.mp4).*
+**Tiamat reached 14.64 FPS at 1280 × 720** in the final 160-interval sample, against 14.45 FPS in the paired FPS5 run. The median frame time stayed at 68.0 ms. The 95th percentile fell from 97.2 to 88.6 ms. The 30 FPS target remains open.
+
+| [Tiamat · Whirlwind](media/fps6/tiamat-1820.png) | [Opening field · Cornelia](media/fps6/field-3500.png) |
+| --- | --- |
+| [![Whirlwind in the illuminated Tiamat arena](media/fps6/tiamat-1820.png)](media/fps6/tiamat-1820.png) | [![Jack in the golden field under the bright sky](media/fps6/field-3500.png)](media/fps6/field-3500.png) |
+| FPS6 · 256 KiB setting · 14.64 FPS | FPS6 field test · 15.54 FPS in the last 160 intervals |
+
+Select either image for the full 720p capture. [See the timing tables and two failed attempts](bench/FPS6.md) · [View the timing data](bench/fps6-720p.csv) · [Earlier Tiamat video, December 27](media/tiamat-720p.mp4).
 
 ## What can I run?
 
@@ -14,17 +21,14 @@ An unofficial research project adapting the PS4 version of **Stranger of Paradis
 
 You can build the lab, run the tests and analyze the frame timings from a clean checkout. Research on the full runtime needs additional local inputs. [BUILD.md](BUILD.md) describes both paths and the outstanding gaps.
 
-## Progress on 27 December 2026
+## What changed
 
-| Area | Evidence |
-| --- | --- |
-| Gameplay | Interactive combat observed on the S25 Ultra with Adreno 830. Only PS4 CUSA29578 v1.00 tested. |
-| Rendering | Tiamat and the [opening field](media/field-720p.png) are visible after Antigravity's lighting and exposure fixes. Both field entry paths still need a matched retest. |
-| Tiamat at 1280 × 720 | Reference **6.98 FPS**, reduced threading **7.19 FPS** across two runs each. The second pair was nearly tied. The 30 FPS target remains open. |
-| Resolution | A 640 × 360 output still showed 1280 × 720 scene draws. The selector alone cannot establish internal resolution. |
-| Coverage | Campaign progression, other devices, sustained sessions and v1.32 remain unverified. |
+- **CPU and GPU synchronization.** FPS6 extends shader mirroring to graphics, compute and fetch programs. It keeps the graphics preparation path serial and avoids forcing a full drain on every CPU write fault.
+- **Graphics.** Antigravity’s lighting and exposure corrections remained in place. The four tracked shader files matched their reference hashes. The two opening-field entry paths still need a matched visual test.
+- **Stability.** Two scripted FPS6 field sessions ran with a 260-second timeout without a recorded Vulkan device loss. A parallel preparation experiment and an FPS5 run did lose the device. The cause remains under investigation.
+- **Coverage.** The maintainer reported smoother play on the S25 Ultra. Testing covers CUSA29578 v1.00 on one phone. Longer sessions, campaign progression, other devices and v1.32 remain unverified.
 
-See the [measurements and history](STATUS.md), [960 frame intervals](bench/tiamat-720p.csv) and [roadmap](ROADMAP.md).
+[Technical history](STATUS.md) · [Roadmap](ROADMAP.md)
 
 ## Where to contribute
 

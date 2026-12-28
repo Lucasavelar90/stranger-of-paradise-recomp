@@ -1,10 +1,27 @@
 # Technical status
 
-Updated 27 December 2026. These are internal measurements on one Galaxy S25 Ultra, Adreno 830, Turnip 26.2.3. The [video](media/tiamat-720p.mp4) and [opening field image](media/field-720p.png) come from the local development setup.
+Updated 28 December 2026. Measurements use one Galaxy S25 Ultra, Adreno 830, Turnip 26.2.3 and locally prepared CUSA29578 v1.00 data. The public Controller Lab APK only tests input.
 
-## Tiamat at 720p
+## December 28 · FPS6
 
-Antigravity's graphics work restores the original lighting path for `97abdddb`, uses the luminance histogram and reduction passes `db175c88` and `5a0ee3b6`, and guards `55bec1a6` against negative and non-finite values. The benchmark kept `BB_READBACKS=2`. The arena and opening field were visible in development captures. The field image predates the last build. A matched Continue versus stage-transition check is still needed.
+The [FPS6 report](bench/FPS6.md) covers shader mirroring, CPU writes, serial submission and the 256 KiB buffer threshold. [Tiamat](media/fps6/tiamat-1820.png) and the [opening field](media/fps6/field-3500.png) were captured at 1280 × 720. The installed prototype and the benchmark runner share the tested source profile. The runner uses scripted input and omits the Android touch interface and audio.
+
+| Tiamat, final comparison | Mean FPS | Mean frame time | p95 | Intervals over 100 ms |
+| --- | ---: | ---: | ---: | ---: |
+| FPS5 experimental baseline | 14.45 | 69.20 ms | 97.2 ms | 4 of 160 |
+| FPS6, 256 KiB | 14.64 | 68.32 ms | 88.6 ms | 4 of 160 |
+
+The gain was small in this pair. A second 256 KiB run measured 14.21 FPS. Enemy attacks and thermal conditions varied. The earlier 7.19 FPS measurement below used a different build and session, so it cannot isolate the effect of FPS6.
+
+The field runs recorded 4,479 and 4,690 presentation timestamps. Neither logged a Vulkan device loss. These captures establish field rendering and continued presentation. The earlier freeze during the second tutorial still warrants an explicit Soul Burst and post-combat movement check on the packaged FPS6 build. No end-to-end campaign claim is implied.
+
+[Timing data](bench/fps6-720p.csv) · [Offline analysis](bench/fps6.py) · [Remaining work](ROADMAP.md)
+
+## December 27 · Tiamat at 720p
+
+The [original clip](media/tiamat-720p.mp4) and [earlier field image](media/field-720p.png) belong to this stage of development.
+
+Antigravity's graphics work restores the original lighting path for `97abdddb`, uses the luminance histogram and reduction passes `db175c88` and `5a0ee3b6`, and guards `55bec1a6` against negative and non-finite values. The benchmark kept `BB_READBACKS=2`. The arena and opening field were visible in development captures. The field image above predates FPS6. A matched Continue versus stage-transition check is still needed.
 
 A separate Vulkan trace at 640 × 360 output showed thousands of indexed draws in the 1280 × 720 scene and a 1920 × 1080 HUD target. Reducing the output size did not establish a reduction in the main scene workload. All six runs below kept both scene and output at 1280 × 720.
 
@@ -17,7 +34,7 @@ A separate Vulkan trace at 640 × 360 output showed thousands of indexed draws i
 | poolA | Collision worker reuse | 6.746 | 148.238 | 202.245 |
 | queueB | More parallelism | 6.538 | 152.958 | 201.107 |
 
-Across the two paired runs per profile, total intervals divided by elapsed time gives **6.98 FPS reference and 7.19 FPS with reduced threading**. The observed 3% difference nearly disappears in the reverse-order pair. Android reported thermal status 2 during the session and boss attacks vary. Treat the result as preliminary. The 30 FPS target requires 33.3 ms per frame against the observed 139.1 ms.
+Across the two paired runs per profile, total intervals divided by elapsed time gives **6.98 FPS reference and 7.19 FPS with reduced threading**. The observed 3% difference nearly disappears in the reverse-order pair. Android reported thermal status 2 during the session and boss attacks vary. Treat the result as preliminary. The 30 FPS target requires 33.3 ms per frame against the 139.1 ms observed in this earlier test.
 
 The isolated Android runner used copies of the arena profile, warm caches, no audio, no touch overlay and no frame generation. A yellow boss bar starts the sample. Each run records 160 monotonic frame intervals after the presentation wait, including three snapshots. The 95th percentile is the 152nd sorted interval. An earlier attempt (`origA`) rendered only the HUD on black and was excluded. Check the images manually because HUD detection alone can accept broken rendering.
 

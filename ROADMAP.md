@@ -2,10 +2,10 @@
 
 ## Next steps at 720p
 
-1. Capture CPU preparation, GPU execution and presentation waits on the same timeline. Compare matched attacks across alternating runs and record thermal state. The current mean is about 139 ms with reduced threading. A sustained 30 FPS requires about 33.3 ms per frame.
-2. Preserve the Tiamat storm, final attack, ground geometry, shadows and exposure. Compare the opening field after Continue and a normal transition using the same camera and save.
-3. Investigate the intermittent HUD-only start. Count failures even when those samples cannot provide valid combat timings.
-4. Trace which targets depend on the output setting. Keep the 1280 × 720 reference path intact and report scene, HUD and output dimensions separately.
+1. **Check stability first.** Repeat the second tutorial, Soul Burst and movement after combat. Test longer sessions on the packaged FPS6 build. Record startup failures and Vulkan device losses even when no timing sample is possible.
+2. **Isolate the parallel preparation failure.** Keep the serial path as a control. Vary preparation workers, the draw pipeline and the recording thread independently. Log driver, thermal state and the failing submission or fence wait.
+3. **Find the remaining frame cost.** The [December 28 Tiamat sample](bench/FPS6.md) averaged 68.32 ms. Sustained 30 FPS needs about 33.33 ms. Measure CPU preparation, GPU execution, end-of-frame labels and presentation on one timeline. Preserve synchronization for actual GPU results.
+4. **Protect rendering quality.** Check the Tiamat storm, final attack, ground, shadows and exposure. Compare the opening field after Continue and a normal transition with matched camera and save data. Track HUD-only starts and report scene, HUD and output dimensions separately.
 
 ## Contributor tooling
 
