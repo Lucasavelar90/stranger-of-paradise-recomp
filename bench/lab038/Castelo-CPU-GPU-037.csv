@@ -1,0 +1,4 @@
+﻿Teste;Intervalos;Amostras GPU;Quadro (ms);Ocupação (%);Ativa (ms/quadro);Ociosa (ms/quadro);FPS se ociosidade zero;Redução ativa restante (ms)
+warmc;498;23;55,901;81,235;45,411;10,49;22,021;12,078
+warmv;507;23;54,852;81,033;44,448;10,404;22,498;11,115
+samplev;491;23;56,422;80,436;45,383;11,038;22,035;12,05

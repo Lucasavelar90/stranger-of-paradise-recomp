@@ -1,0 +1,11 @@
+﻿Teste;Quadro inicial;Quadro final;Intervalos;FPS;Média (ms);P95 (ms);Pior (ms);Acima de 100 ms
+Controle 0.3;3868;4028;160;19,95;50,13;59,59;68,97;0
+Controle 0.3;3828;4108;280;19,77;50,57;59,59;68,97;0
+Transição de sombra, shaders de teste;2921;3081;160;20,04;49,91;55,67;65,35;0
+Transição de sombra, shaders de teste;2881;3161;280;20,16;49,60;57,49;65,35;0
+0.3.1 com shaders automáticos;2953;3113;160;19,95;50,12;59,76;127,23;3
+0.3.1 com shaders automáticos;2913;3193;280;20,55;48,66;59,26;127,23;4
+0.3.2 com transição nas bordas;2907;3067;160;23,12;43,26;57,13;69,04;0
+0.3.2 com transição nas bordas;2867;3147;280;22,58;44,29;58,51;69,04;0
+0.3.2 com shaders automáticos;2748;2908;160;22,82;43,83;63,47;66,46;0
+0.3.2 com shaders automáticos;2708;2988;280;22,40;44,65;62,52;70,34;0

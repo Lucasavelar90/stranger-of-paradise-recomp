@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.InputDevice;
+import android.hardware.input.InputManager;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -44,7 +45,47 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private OverlayView overlayView;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean started = false;
+    static boolean padPresent(){
+        for(int id:InputDevice.getDeviceIds()){
+            InputDevice d=InputDevice.getDevice(id);
+            if(d!=null&&!d.isVirtual()&&(d.supportsSource(InputDevice.SOURCE_GAMEPAD)||d.supportsSource(InputDevice.SOURCE_JOYSTICK)))return true;
+        }
+        return false;
+    }
     private boolean showTouch = true;
+    private boolean connected;
+    private void syncDevices(boolean reset) {
+        boolean present = padPresent();
+        if (reset) {
+            hwButtons.clear();
+            hwLx = hwLy = hwRx = hwRy = 128;
+            hwL2 = hwR2 = 0;
+            pushPadState();
+        }
+        if (connected != present) {
+            connected = present;
+            showTouch = !present;
+            overlayView.clearTouch();
+        }
+    }
+    private final InputManager.InputDeviceListener pads = new InputManager.InputDeviceListener() {
+        public void onInputDeviceAdded(int id) { syncDevices(false); }
+        public void onInputDeviceChanged(int id) { syncDevices(false); }
+        public void onInputDeviceRemoved(int id) { syncDevices(true); }
+    };
+
+    @Override protected void onResume() {
+        super.onResume();
+        getSystemService(InputManager.class).registerInputDeviceListener(pads, handler);
+        syncDevices(true);
+    }
+
+    @Override protected void onPause() {
+        getSystemService(InputManager.class).unregisterInputDeviceListener(pads);
+        overlayView.clearTouch();
+        syncDevices(true);
+        super.onPause();
+    }
     private static final int[][] RES_MODES = {{1280, 720}, {960, 540}, {854, 480}, {640, 360}};
     private static final String[] RES_LABELS = {"720p", "540p", "480p", "360p"};
     private int resIdx = 0;
@@ -153,7 +194,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         File libraries = new File(getApplicationInfo().nativeLibraryDir);
         if (!new File(libraries, "libbb_probe.so").isFile()) {
             controllerLab = true;
-            statusText = "SOP    /    CONTROLLER LAB                                      ARM64     •     0.2.0-dev.1";
+            statusText = "SOP    /    CONTROLLER LAB                                      ARM64     •     0.3.8-lab";
             overlayView.invalidate();
             return;
         }
@@ -378,6 +419,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             };
         }
 
+        private void clearTouch() {
+            ptrBtns.clear();
+            lPtr = rPtr = -1;
+            touchLx = touchLy = touchRx = touchRy = 128;
+            lKnobX = lStickX; lKnobY = lStickY;
+            rKnobX = rStickX; rKnobY = rStickY;
+            rebuildTouchButtons();
+        }
+
         private void rebuildTouchButtons() {
             touchButtons.clear();
             for (String b : ptrBtns.values()) {
@@ -421,12 +471,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
             int action = ev.getActionMasked();
             if (action == MotionEvent.ACTION_CANCEL) {
-                ptrBtns.clear();
-                lPtr = rPtr = -1;
-                touchLx = touchLy = touchRx = touchRy = 128;
-                lKnobX = lStickX; lKnobY = lStickY;
-                rKnobX = rStickX; rKnobY = rStickY;
-                rebuildTouchButtons();
+                clearTouch();
                 return true;
             }
             int idx = ev.getActionIndex();
@@ -440,6 +485,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (dx * dx + dy * dy <= (b.r * 1.25f) * (b.r * 1.25f)) {
                         if (b.id.equals("_hud")) {
                             showTouch = !showTouch;
+                            clearTouch();
                             invalidate();
                             return true;
                         }
@@ -507,7 +553,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 float mid = getWidth() * 0.5f;
                 pText.setTextSize(2.3f * u);
                 pText.setColor(Color.rgb(146, 171, 193));
-                c.drawText("SOP   /   ANDROID      •      ARM64      /      0.2.0-dev.1", mid, 24*u, pText);
+                c.drawText("SOP   /   ANDROID      •      ARM64      /      0.3.8-lab", mid, 24*u, pText);
                 pText.setTextSize(5.2f * u);
                 pText.setColor(Color.WHITE);
                 c.drawText("Controller lab", mid, 34*u, pText);

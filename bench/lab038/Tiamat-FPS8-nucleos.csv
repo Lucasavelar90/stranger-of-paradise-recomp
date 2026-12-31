@@ -1,0 +1,13 @@
+﻿teste;thread;n;mask;ticks;trocas_observadas;cpu0;cpu1;cpu2;cpu3;cpu4;cpu5;cpu6;cpu7
+c01;shadPS4:GpuComm;35;0xff;434;30;2;9;6;5;9;4;0;0
+c01;[Ragnarok]Game;35;0xff;240;26;8;3;7;2;6;9;0;0
+c01;KTSL2_Render;35;0xff;327;26;3;7;11;4;6;4;0;0
+c02;shadPS4:GpuComm;31;0x80;348;0;0;0;0;0;0;0;0;31
+c02;[Ragnarok]Game;31;0xff;211;24;2;6;7;2;5;7;2;0
+c02;KTSL2_Render;31;0xff;308;22;1;7;3;1;9;9;1;0
+c03;shadPS4:GpuComm;34;0x80;424;0;0;0;0;0;0;0;0;34
+c03;[Ragnarok]Game;34;0xff;265;33;2;6;8;4;6;7;1;0
+c03;KTSL2_Render;34;0xff;441;30;4;7;4;6;6;7;0;0
+c04;shadPS4:GpuComm;35;0xff;408;29;3;6;3;7;3;4;7;2
+c04;[Ragnarok]Game;35;0xff;181;28;5;4;1;7;10;2;1;5
+c04;KTSL2_Render;35;0xff;291;30;1;7;4;5;3;7;5;3

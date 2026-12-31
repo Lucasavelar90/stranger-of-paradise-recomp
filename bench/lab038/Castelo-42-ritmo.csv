@@ -1,0 +1,8 @@
+﻿Rodada;Janela;Limitador;Intervalos;FPS;P95 ms;Acima 40 ms %;Acima 50 ms %;GPU MHz;Teto MHz;Espera apresentação ms
+clock42a;1;apresentação;175;26,92;54,34;13,1;5,1;961;1200;2,117
+clock42a;2;original;174;26,87;51,6;18,4;6,9;962;1200;2,266
+clock42a;3;original;165;25,57;59,87;29,1;6,1;922;1200;0,821
+clock42a;4;apresentação;147;22,61;69,4;40,1;24,5;731;948;0,751
+clock42a;5;original;97;14,82;86,82;100,0;100,0;443;443;0,001
+clock42a;6;original;96;14,88;84,67;100,0;100,0;443;443;0,001
+clock42a;7;apresentação;106;16,44;83,06;100,0;94,3;470;484;0,001

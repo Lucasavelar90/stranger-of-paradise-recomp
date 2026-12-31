@@ -1,0 +1,1110 @@
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -153,6 +153,14 @@
+ static ABI void guest_finalize(void *dso) { runtime_finalize(dso); }
+ static _Atomic uint32_t next_guard_owner=1;
+ static _Thread_local uint32_t guard_owner;
++
++void sop_reset_module_tls(void) {
++    for (unsigned i=2;i<TLS_MODULES;i++) {
++        free(tls_blocks[i]);
++        tls_blocks[i]=NULL;
++    }
++    guard_owner=0;
++}
+ static ABI int guard_acquire(uint64_t *guard) {
+     _Atomic uint64_t *state = (_Atomic uint64_t *)guard;
+     /* Dump libc uses the low byte for completion and the dword at +4 as lock.
+@@ -268,7 +276,8 @@
+     if (save) return save;
+     uintptr_t file = runtime_file_resolve(name);
+     if (file) return file;
+-    return bbgpu_resolve(name);
++    extern uintptr_t sop_clock_resolve(const char*);
++    return sop_clock_resolve(name);
+ }
+ static const struct { const char *nid, *symbol; } import_names[]={
+ #include "import_names.inc"
+--- a/src/runtime_ngs2.c
++++ b/src/runtime_ngs2.c
+@@ -8,6 +8,8 @@
+ #include <time.h>
+ 
+ #include "runtime.h"
++#include "mix.h"
++#include "ngs_fx.h"
+ #include "third_party/LibAtrac9/C/src/libatrac9.h"
+ 
+ #ifdef __x86_64__
+@@ -157,6 +159,10 @@
+     Ngs2Port ports[NGS2_MAX_PORTS];
+     Ngs2Matrix matrices[NGS2_MAX_MATRICES];
+ 
++    VoiceFx fx;
++    int is_short;
++    float detail_gain;
++    unsigned detail_hold;
+     /* Sampler state */
+     Ngs2WfFormat fmt;
+     uint32_t sample_bytes;
+@@ -300,6 +306,7 @@
+ }
+ 
+ static void voice_reset(Ngs2Voice *v) {
++    fx_reset(&v->fx);
+     voice_clear_blocks(v);
+     if (v->at9_handle) {
+         Atrac9ReleaseHandle(v->at9_handle);
+@@ -319,6 +326,7 @@
+     v->pitch_ratio = 1.0f;
+     v->num_decoded_samples = 0;
+     v->waveform_data = NULL;
++    v->is_short=0;v->detail_gain=0;v->detail_hold=0;
+     v->last_user_data = 0;
+     memset(&v->fmt, 0, sizeof(v->fmt));
+     memset(v->vag_h1, 0, sizeof(v->vag_h1));
+@@ -433,6 +441,86 @@
+ }
+ 
+ static uint64_t g_blocks_decoded = 0;
++typedef struct {
++    unsigned queued,decoded,silent,unrouted,muted,boosted,decoder_errors;
++    float source_peak,mix_peak;
++} ShortStats;
++static ShortStats sfx;
++static int retain_for_release(Ngs2Voice *v){
++    Ngs2BlockNode *b=v->blk_head;
++    if(!b)return 0;
++    if(b->is_at9||b->decoded_pcm||b->raw_copy)return 1;
++    if(!v->is_short||b->next||!b->raw_data||!v->frame_bytes||v->fmt.num_ch!=1)return 0;
++    size_t n=(size_t)b->num_frames*v->frame_bytes;
++    if(!n||n>192*1024)return 0;
++    uint8_t *owned=malloc(n);
++    if(!fx_snapshot(owned,(uintptr_t)b->raw_data,n)){free(owned);return 0;}
++    b->raw_data=b->raw_copy=owned;
++    return 1;
++}
++static int short_enabled(void){
++    static int state;
++    if(!state){const char *s=getenv("SOP_SHORT_FX");state=(s&&*s=='1')?2:1;}
++    return state==2;
++}
++static void short_mix(Ngs2Voice *v,float *buf,unsigned grain,float peak,unsigned rate){
++    /* Compare silence, missing destinations and a muted mono matrix separately.
++       No waveform, pointer, sample ID or voice data is written to the log. */
++    if(peak<=1.e-7f){sfx.silent++;return;}
++    sfx.decoded++;if(peak>sfx.source_peak)sfx.source_peak=peak;
++    int linked=0;float weight=0.f;
++    for(int i=0;i<NGS2_MAX_PORTS;i++){
++        Ngs2Port *p=&v->ports[i];int d=p->dest_vi;
++        if(d<0||d>=g_voice_hi)continue;
++        Ngs2Voice *bus=&g_voices[d];
++        if(!bus->used||bus->handle!=p->dest_handle||!bus->setup||!bus->playing||bus->bus_buf_idx<0)continue;
++        linked=1;
++        if(!isfinite(p->volume)||p->volume==0)continue;
++        int m=p->matrix_id;
++        float level=1.f;
++        if(m>=0&&m<NGS2_MAX_MATRICES&&v->matrices[m].num_levels==bus->bus_ch){
++            level=0.f;
++            for(unsigned c=0;c<bus->bus_ch;c++)
++                level=fmaxf(level,fabsf(v->matrices[m].levels[c]));
++        }
++        /* Upper bound across sends. Leave panning and relative gains intact. */
++        weight+=fabsf(p->volume)*level;
++    }
++    int open=weight>0.f;
++    if(!linked)sfx.unrouted++;else if(!open)sfx.muted++;
++    if(!short_enabled()||!open)return;
++    /* One-shot detail. A loud hit in the middle of a grain should not
++       drop the gain instantly at the start of that grain. Ramp into the
++       hit, then hold for 45 ms to avoid pumping up the decay. */
++    if(!grain || !rate || !isfinite(peak) || !isfinite(weight))return;
++    float target=fx_clamp(.0625f/fmaxf(peak*weight,1.e-8f),1.f,2.f);
++    float prev=v->detail_gain;
++    if(prev<1.f)prev=target;
++    float gain=target;
++    unsigned ramp=grain;
++    if(target<=prev){
++        if(target<2.f)v->detail_hold=rate*45u/1000u;
++        if(prev>target){
++            /* A short bounded look-ahead, using only the current grain. */
++            unsigned n=rate/500u;
++            if(n>grain)n=grain;
++            ramp=1;
++            while(ramp<n && fabsf(buf[ramp-1])*weight*prev<.09f)ramp++;
++        }
++    }else{
++        unsigned hold=v->detail_hold;
++        v->detail_hold=hold>grain?hold-grain:0;
++        float elapsed=grain>hold?(float)(grain-hold):0.f;
++        gain=prev+(target-prev)*(elapsed/(.12f*rate+elapsed));
++    }
++    v->detail_gain=gain;
++    if(gain>1.0001f||prev>1.0001f){
++        sfx.boosted++;
++        float step=(gain-prev)/(float)ramp;
++        for(unsigned j=0;j<grain;j++)
++            buf[j]*=j<ramp?prev+step*(j+1):gain;
++    }
++}
+ static uint64_t g_add_us = 0;
+ static uint64_t g_ren_us = 0;
+ static uint64_t g_add_bytes = 0;
+@@ -453,6 +541,20 @@
+     if (!data || !blocks || num_blocks > 32) return (int)0x80900001;
+ 
+     v->waveform_data = data;
++    v->is_short=0;v->detail_gain=0;v->detail_hold=0;
++    if(!(flags&1u) && num_blocks==1 && v->fmt.num_ch==1 && !blocks[0].num_repeats){
++        uint64_t frames=blocks[0].num_samples;
++        if(!frames||frames==UINT32_MAX){
++            if(v->at9_handle&&v->at9_superframe_size>0){
++                frames=((uint64_t)blocks[0].data_size+v->at9_superframe_size-1)/v->at9_superframe_size;
++                frames*=v->at9_frames_in_sf*v->at9_frame_samples;
++            }else if (v->fmt.wf_type==NGS2_WF_VAG||v->fmt.wf_type==NGS2_WF_HEVAG)
++                frames=blocks[0].data_size/16*28;
++            else if(v->frame_bytes)frames=blocks[0].data_size/v->frame_bytes;
++        }
++        v->is_short=frames>0&&frames<=v->fmt.sample_rate;
++        if(v->is_short)sfx.queued++;
++    }
+     uint32_t t = v->fmt.wf_type;
+     uint32_t ch = v->fmt.num_ch;
+ 
+@@ -571,6 +673,7 @@
+         int used = 0;
+         int st = Atrac9Decode(v->at9_handle, blk->raw_data + blk->byte_off, v->at9_tmp, &used);
+         if (st != 0 || used <= 0 || blk->byte_off + (uint32_t)used > blk->data_size) {
++            if(v->is_short)sfx.decoder_errors++;
+             blk->eof = 1;
+             break;
+         }
+@@ -665,6 +768,7 @@
+                 v->blk_head = blk->next;
+                 if (!v->blk_head) v->blk_tail = NULL;
+                 free(blk->decoded_pcm);
++                free(blk->raw_copy);
+                 free(blk);
+                 if (v->blk_head) v->blk_head->position += carry;
+             }
+@@ -732,7 +836,9 @@
+     for (uint32_t f = 0; f < grain; ++f) {
+         const float *in = src + (size_t)f * sc;
+         float *out = dst + (size_t)f * dc;
+-        if (sc == dc) {
++        if (sc>2 && dc<=2 && expanded_mix()) {
++            mix_bus(in,sc,out,dc,vol);
++        } else if (sc == dc) {
+             for (uint32_t c = 0; c < dc; ++c) out[c] += in[c] * vol;
+         } else if (sc == 1) {
+             out[0] += in[0] * vol;
+@@ -1008,8 +1114,14 @@
+         if (sz < 12) break;
+         uint32_t ev = *(const uint32_t *)(body + 0);
+         if (ev == 0) { /* Play */
++            if (!v->playing || v->fx.env.release) fx_start(&v->fx.env);
+             v->playing = 1; v->paused = 0; v->state_flags = 1;
+         } else if (ev == 1 || ev == 2) { /* Stop / StopImmediately */
++            /* Only owned waveform storage can outlive a Stop. */
++            if(ev==1 && v->playing && !v->paused && v->blk_head &&
++               fx_release(&v->fx.env) && retain_for_release(v))break;
++            v->fx.env.release=0;
++            v->fx.peak=0;v->fx.env.gain=0;
+             v->playing = 0; v->paused = 0; v->state_flags = 0;
+             if (is_sampler_rack(v->rack_id)) voice_clear_blocks(v);
+         } else if (ev == 3) { /* Kill */
+@@ -1051,13 +1163,101 @@
+         }
+         break;
+     }
++    case 0x10000006u: { /* sampler envelope */
++        if(sz>=24 && fx_enabled() && is_sampler_rack(v->rack_id)){
++            int ok=fx_config_envelope(&v->fx.env,body);
++            static int count;
++            if(count<4){ count++;
++                FxEnvelope *e=&v->fx.env;
++                fprintf(stderr,"SOP FX envelope ok=%d forward=%u total=%u curve=%u frames=%u level=%.3f\n",
++                    ok,e->attack,e->total,e->point[0].curve,e->point[0].duration,e->point[0].height);
++            }
++        }
++        break;
++    }
++    case 0x1000000au: { /* Sampler filter, first slot. */
++        if(sz>=48&&fx_enabled()&&is_sampler_rack(v->rack_id)){
++            unsigned hz=g_sys[g_racks[v->rack_idx].sys_idx].sample_rate;
++            if(fx_filter_set(&v->fx.filter,body,hz))break;
++            unsigned type=fx_uint(body+8);
++            static unsigned count;
++            if(type && count<6){
++                count++;
++                fprintf(stderr,"SOP FX unsupported sampler filter type=%u slot=%u mask=%x fc=%.1f q=%.3f\n",
++                    type,fx_uint(body),fx_uint(body+12),fx_float(body+16),fx_float(body+20));
++            }
++        }
++        break;
++    }
++    case 0x40001500u: { /* custom gain 0 */
++        if(sz>=40 && fx_enabled() && is_bus_rack(v->rack_id)){
++            float g[8];memcpy(g,body,sizeof(g));int changed=0;
++            for(unsigned c=0;c<8;c++){
++                if(!isfinite(g[c])||fabsf(g[c])>8.f)return;
++                changed|=g[c]!=1.f;
++            }
++            memcpy(v->fx.channel,g,sizeof(g));v->fx.gainSet=changed;
++        }
++        break;
++    }
++    case 0x40001b01u: { /* custom reverb 1 */
++        if(sz>=96&&fx_enabled()&&is_bus_rack(v->rack_id)){
++            unsigned hz=g_sys[g_racks[v->rack_idx].sys_idx].sample_rate;
++            int ok=fx_room_set(&v->fx,body,hz);
++            static int seen;
++            if(seen<4 && ++seen)fprintf(stderr,"SOP FX room ok=%d wet=%.3f dry=%.3f decay=%.3f\n",
++                ok,fx_float(body),fx_float(body+4),fx_float(body+20));
++        }
++        break;
++    }
++    case 0x20000005u: { /* Submixer peak meter */
++        if(fx_enabled() && v->rack_id==NGS2_RACK_SUBMIXER && sz>=16){
++            v->fx.meter=fx_uint(body)==1;
++            v->fx.peak=0.f;
++        }
++        break;
++    }
++    case 0x30000001u: { /* Mastering matrix, explicit 8 x 8 */
++        if(!is_mastering_rack(v->rack_id)||!fx_enabled()) break;
++        v->fx.routing=0;
++        if(sz<24||v->bus_ch!=8||fx_uint(body)!=15||fx_uint(body+4)!=64)break;
++        uintptr_t addr=0;memcpy(&addr,body+8,sizeof(addr));
++        int ok=fx_read_points(v->fx.matrix,addr,sizeof(v->fx.matrix)),identity=1;
++        unsigned nonzero=0;
++        for(unsigned k=0;ok&&k<64;k++){
++            float gain=v->fx.matrix[k];
++            if(!isfinite(gain)||fabsf(gain)>4.f){ok=0;break;}
++            if(gain!=(k%9==0?1.f:0.f))identity=0;
++            nonzero+=gain!=0.f;
++        }
++        if(ok&&!identity)v->fx.routing=1;
++        static unsigned reports;
++        if(reports<4){
++            reports++;
++            fprintf(stderr,"SOP NGS master 8x8 mode=%s active_levels=%u\n",
++                !ok?"fallback":identity?"identity":nonzero?"matrix":"mute",nonzero);
++        }
++        break;
++    }
++    case 0x30000002u: { /* Mastering LFE */
++        if(sz>=16 && fx_enabled() && is_mastering_rack(v->rack_id)){
++            unsigned hz=g_sys[g_racks[v->rack_idx].sys_idx].sample_rate;
++            fx_lfe_set(&v->fx.lfe,fx_uint(body)?fx_uint(body+4):0,hz);
++        }
++        break;
++    }
+     case 0x20000000u: /* SubmixerSetup / ReverbSetup */
+     case 0x40020000u: /* CustomSubmixerSetup */
+     case 0x30000000u: /* MasteringSetup */
+     {
+         if (sz >= 12) {
+             uint32_t ch = *(const uint32_t *)(body + 0);
++            if (id==0x40020000u && sz>=24 && expanded_mix()){
++                uint32_t out_ch;memcpy(&out_ch,body+4,4);
++                if(out_ch>0 && out_ch<=NGS2_MAX_CH)ch=out_ch;
++            }
+             if (ch < 1 || ch > NGS2_MAX_CH) ch = 8;
++            fx_reset(&v->fx);
+             if (v->bus_buf_idx < 0) v->bus_buf_idx = alloc_bus_buf();
+             v->bus_ch = ch;
+             v->setup = (v->bus_buf_idx >= 0);
+@@ -1072,8 +1272,15 @@
+         }
+         break;
+     }
+-    default:
+-        break;
++    default: {
++        static uint32_t unknown[32];static unsigned count;
++        if(expanded_mix() && count<32){
++            for(unsigned i=0;i<count;i++)if(unknown[i]==id)return;
++            unknown[count++]=id;
++            fprintf(stderr,"SOP audio: unimplemented parameter id=0x%x rack=0x%x size=%u\n",id,v->rack_id,sz);
++        }
++        break;
++    }
+     }
+ }
+ 
+@@ -1104,9 +1311,16 @@
+     if (vi >= 0) {
+         Ngs2Voice *v = &g_voices[vi];
+         if (size >= 4) *(uint32_t *)state = v->state_flags;
++        if(v->rack_id==NGS2_RACK_SUBMIXER && size>=12 && v->fx.meter && v->playing){
++            memcpy((uint8_t*)state+8,&v->fx.peak,sizeof(float));
++        }
+         if (is_sampler_rack(v->rack_id) && size >= sizeof(Ngs2SamplerState)) {
+             Ngs2SamplerState *ss = (Ngs2SamplerState *)state;
+             ss->state_flags = v->state_flags;
++            if (fx_enabled() && v->state_flags && v->playing){
++                ss->env_height = v->fx.env.total?v->fx.env.gain:1.f;
++                ss->peak_height = v->fx.peak;
++            }
+             ss->num_decoded_samples = v->num_decoded_samples;
+             ss->decoded_data_size = v->num_decoded_samples * v->frame_bytes;
+             ss->user_data = v->last_user_data;
+@@ -1158,7 +1372,7 @@
+     }
+ 
+     /* 2. Render all active Sampler voices and mix into patched destinations */
+-    float tmp_out[NGS2_MAX_GRAIN * NGS2_MAX_CH];
++    static float tmp_out[NGS2_MAX_GRAIN * NGS2_MAX_CH];
+     uint32_t active_samplers = 0;
+     for (int i = 0; i < g_voice_hi; ++i) {
+         Ngs2Voice *v = &g_voices[i];
+@@ -1167,11 +1381,23 @@
+         if (!v->setup || !v->playing || v->paused || !v->blk_head) continue;
+         active_samplers++;
+         sampler_render(v, tmp_out, grain, sys_rate);
++        if(v->fx.filter.rate)fx_filter(&v->fx.filter,tmp_out,grain,v->fmt.num_ch);
++        if(v->fx.env.total && fx_envelope(&v->fx.env,tmp_out,grain,v->fmt.num_ch)){
++            v->playing=0;v->state_flags=0;voice_clear_blocks(v);
++        }
++        if(fx_enabled()||v->is_short){
++            float peak=0.f;
++            for(unsigned n=0;n<grain*v->fmt.num_ch;n++){
++                float x=fabsf(tmp_out[n]);if(x>peak)peak=x;
++            }
++            v->fx.peak=peak;
++            if(v->is_short)short_mix(v,tmp_out,grain,peak,sys_rate);
++        }
+         mix_into_bus(v, tmp_out, v->fmt.num_ch, grain);
+     }
+ 
+     /* 3. Topological DFS over all bus voices (sources before sinks) */
+-    int order[NGS2_MAX_BUS_BUFS * 2];
++    int order[NGS2_MAX_VOICES];
+     int ocount = 0;
+     for (int i = 0; i < g_voice_hi; ++i) {
+         Ngs2Voice *v = &g_voices[i];
+@@ -1183,11 +1409,20 @@
+     for (int k = ocount - 1; k >= 0; --k) {
+         Ngs2Voice *v = &g_voices[order[k]];
+         if (!v->setup || !v->playing || v->bus_ch == 0 || v->bus_buf_idx < 0) continue;
++        fx_bus(&v->fx,g_bus_bufs[v->bus_buf_idx],grain,v->bus_ch);
++        if(v->fx.meter){
++            float h=0.f;
++            for(unsigned j=0;j<grain*v->bus_ch;j++){
++                float x=fabsf(g_bus_bufs[v->bus_buf_idx][j]);
++                if(x>h)h=x;
++            }
++            v->fx.peak=h;
++        }
+         mix_into_bus(v, g_bus_bufs[v->bus_buf_idx], v->bus_ch, grain);
+     }
+ 
+     /* 4. Mix Mastering voices into output buffers */
+-    float mix_out[NGS2_MAX_GRAIN * NGS2_MAX_CH];
++    float *mix_out=tmp_out; /* All sampler sends completed. */
+     float peak = 0.0f;
+     for (uint32_t bi = 0; bi < num; ++bi) {
+         if (!info[bi].buffer || !info[bi].size || info[bi].num_ch == 0 || info[bi].num_ch > NGS2_MAX_CH)
+@@ -1199,18 +1434,38 @@
+             if (!v->used || g_racks[v->rack_idx].sys_idx != si) continue;
+             if (!is_mastering_rack(v->rack_id)) continue;
+             if (!v->setup || !v->playing || v->output_id != bi || v->bus_buf_idx < 0) continue;
+-            mix_channels(g_bus_bufs[v->bus_buf_idx], v->bus_ch, mix_out, out_ch, grain, 1.0f);
++            fx_lowpass(&v->fx.lfe,g_bus_bufs[v->bus_buf_idx],grain,v->bus_ch);
++            const float *in=g_bus_bufs[v->bus_buf_idx];
++            if(v->fx.routing && out_ch==8 && v->bus_ch==8){
++                /* Same destination-major layout as voice port matrices.
++                   Multiple masters may feed this output. Always accumulate. */
++                for(unsigned oc=0;oc<8;oc++)for(unsigned ic=0;ic<8;ic++){
++                    float w=v->fx.matrix[8*oc+ic];
++                    if(w==0.f)continue;
++                    for(unsigned f=0;f<grain;f++)mix_out[8*f+oc]+=in[8*f+ic]*w;
++                }
++            }else mix_channels(in, v->bus_ch, mix_out, out_ch, grain, 1.0f);
+         }
+         size_t ns = (size_t)grain * out_ch;
+         for (size_t s = 0; s < ns; ++s) {
+             float a = fabsf(mix_out[s]);
+             if (a > peak) peak = a;
+         }
++        size_t cap=info[bi].size/wf_sample_bytes(info[bi].wf_type);
++        if(cap<ns)ns=cap-cap%out_ch;
+         convert_output(mix_out, info[bi].buffer, info[bi].wf_type, ns);
+     }
+ 
+     static uint64_t rcount = 0;
+     rcount++;
++    if(peak>sfx.mix_peak)sfx.mix_peak=peak;
++    if(rcount%500==0){
++        if(sfx.queued||sfx.decoded||sfx.silent||sfx.decoder_errors)
++            fprintf(stderr,"SOP short fx grain=%llu queued=%u audible_grains=%u silent=%u no_bus=%u muted=%u decode_err=%u boosted=%u peak=%.6f mix=%.6f\n",
++                (unsigned long long)rcount,sfx.queued,sfx.decoded,sfx.silent,sfx.unrouted,sfx.muted,
++                sfx.decoder_errors,sfx.boosted,sfx.source_peak,sfx.mix_peak);
++        memset(&sfx,0,sizeof(sfx));
++    }
+     g_ren_us += ngs2_now_us() - rt0;
+     if (ngs2_trace_on() && (rcount <= 5 || (rcount % 500) == 0)) {
+         fprintf(stderr, "NGS2 render #%llu samplers=%u blocks=%llu bytes=%llu add_ms=%.1f ren_ms=%.1f peak=%.4f\n",
+--- a/src/runtime_audio.c
++++ b/src/runtime_audio.c
+@@ -12,6 +12,7 @@
+  * blocking write into the small pipe is the device clock, as the disk driver's was. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#include "mix.h"
+ #include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -127,9 +128,12 @@
+     if (p->channels==1) fl=fr=v[0];
+     else if (p->channels==2) { fl=v[0]; fr=v[1]; }
+     else {
++        if(expanded_mix()){stereo_port(v,&fl,&fr);}
++        else {
+         /* 7.1 down to stereo: centre and surrounds at -3 / -6 dB, normalised so the sum cannot clip. */
+         const float n=1.0f/2.7071f;
+         fl=(v[0]+0.7071f*v[2]+0.5f*v[4]+0.5f*v[6])*n; fr=(v[1]+0.7071f*v[2]+0.5f*v[5]+0.5f*v[7])*n;
++    }
+     }
+     *l=(int)fl; *r=(int)fr;
+ }
+@@ -334,7 +338,7 @@
+             /* The device drains the queue in quanta (21 ms on PipeWire), so the level
+                is a sawtooth: its minimum over ~32 buffers is what gets controlled. */
+             int low=2*(int)bytes, queued=sink_queued(p);
+-            if (queued<(int)bytes) {
++            if (!expanded_mix() && queued<(int)bytes) {
+                 static const unsigned char silence[2048*8*4];
+                 sink_put(p,silence,low-queued<(int)bytes ? low-queued : (int)bytes);
+                 queued=low;
+--- a/src/runtime_file.c
++++ b/src/runtime_file.c
+@@ -122,6 +122,44 @@
+     if (!m) result=ENOENT;
+     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
+     pthread_mutex_unlock(&lock);
++    // Redirect only the two verified archives, with both files published together.
++    if (!result && (!strncasecmp(buffer,"/app0/",6)||!strncasecmp(buffer,"/hostapp/",9))){
++        const char *rel=buffer+(buffer[1]=='a'||buffer[1]=='A'?6:9);
++        int index=!strcasecmp(rel,"motor_package_ps4/ScreenLayout.rdb");
++        if(index||!strcasecmp(rel,"motor_package_ps4/ScreenLayout.rdb.bin_0")){
++            const char *dir=getenv("SOP_PT_DIR");
++            if(dir){
++                char alt[1024];
++                int n=snprintf(alt,sizeof alt,"%s/titles03/ScreenLayout.rdb%s",dir,index?"":".bin_0");
++                if(n>0 && (size_t)n<sizeof alt && (size_t)n<size && access(alt,R_OK)==0){
++                    memcpy(out,alt,n+1);
++                    static int seen[2];
++                    if(!__atomic_exchange_n(&seen[index],1,__ATOMIC_RELAXED))
++                        fprintf(stderr,"SOP PT-BR titles: %s\n",rel);
++                }
++            }
++        }
++    }
++    // Overlay only known message tables. The source package stays read-only.
++    if (!result && (!strncasecmp(buffer,"/app0/string/mes_",17) ||
++                    !strncasecmp(buffer,"/hostapp/string/mes_",20))) {
++        const char *root=getenv("SOP_PT_DIR");
++        const char *leaf=strrchr(buffer,'/')+1;
++        const char *lang=strrchr(leaf,'_');
++        if(root && lang && lang-leaf<110 &&
++           (!strcasecmp(lang,"_esp.bin")||!strcasecmp(lang,"_eng.bin")||!strcasecmp(lang,"_gbr.bin")||
++            !strcasecmp(lang,"_mex.bin")||!strcasecmp(lang,"_ptb.bin")||!strcasecmp(lang,"_prt.bin"))){
++            char alt[1024],base[112];size_t i;
++            for(i=0;i<(size_t)(lang-leaf);i++)base[i]=(leaf[i]>='A'&&leaf[i]<='Z')?leaf[i]+32:leaf[i];
++            base[i]=0;
++            int n=snprintf(alt,sizeof alt,"%s/%s_esp.bin",root,base);
++            if(n>0 && (size_t)n<sizeof alt && (size_t)n<size && access(alt,R_OK)==0){
++                memcpy(out,alt,(size_t)n+1);
++                static int shown;
++                if(!__atomic_exchange_n(&shown,1,__ATOMIC_RELAXED))fprintf(stderr,"SOP PT-BR: %s\n",base);
++            }
++        }
++    }
+     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
+     /* BB_FILE_TRACE=1: every guest path the game opens, stats or checks (mods, missing files). */
+     static int trace=-1;
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -1098,13 +1098,63 @@
+ /* bbport: where direct memory at a guest address lives (BB_GUEST_IN_PLACE: the GPU uses the game's
+  * memory where it is): its offset in direct memory and the end of the mapping, which is contiguous
+  * there. 0 for anything else (flexible memory, reserved or unmapped addresses). */
++static _Thread_local size_t fps7_hints[64];
++static inline size_t fps7_read_index(uintptr_t address) {
++    size_t slot = ((address >> 16) ^ (address >> 22)) & 63u;
++    size_t i = fps7_hints[slot];
++    if (i < vma_count && vmas[i].start <= address && address < vmas[i].end)
++        return i;
++    i = vma_index(address);
++    fps7_hints[slot] = i;
++    return i;
++}
++
++typedef struct {
++    uint64_t generation;
++    uintptr_t start, end;
++    uint64_t phys;
++    int kind;
++} RbcEntry;
++static __thread RbcEntry rbc_cache[8];
++static __thread unsigned rbc_next;
++static __thread unsigned rbc_mru;
++
++static inline void rbc_store(uint64_t gen, const Vma *v) {
++    if (gen & 1) return;
++    unsigned idx = rbc_next++ & 7u;
++    rbc_cache[idx] = (RbcEntry){gen, v->start, v->end, v->phys, v->kind};
++    rbc_mru = idx;
++}
++
+ int runtime_memory_direct_phys(uintptr_t address, uint64_t *phys, uintptr_t *end) {
++    if (__builtin_expect(!exclusive_depth && !(runtime_disabled_optimizations & 1), 1)) {
++        uint64_t gen1 = __atomic_load_n(&table_generation, __ATOMIC_ACQUIRE);
++        if (__builtin_expect(!(gen1 & 1), 1)) {
++            for (unsigned k = 0; k < 8u; ++k) {
++                unsigned idx = (rbc_mru + k) & 7u;
++                const RbcEntry *e = &rbc_cache[idx];
++                if (e->generation == gen1 && e->end && e->start <= address && address < e->end) {
++                    int ok = (e->kind == KIND_DIRECT);
++                    uint64_t p = e->phys + (address - e->start);
++                    uintptr_t ve = e->end;
++                    rbc_mru = idx;
++                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++                    if (__builtin_expect(__atomic_load_n(&table_generation, __ATOMIC_ACQUIRE) == gen1, 1)) {
++                        if (ok) { *phys = p; *end = ve; }
++                        return ok;
++                    }
++                    break;
++                }
++            }
++        }
++    }
+     read_lock();
+-    const size_t i=vma_index(address);
++    const size_t i=fps7_read_index(address);
+     const int ok = i<vma_count && vmas[i].start<=address && address<vmas[i].end && vmas[i].kind==KIND_DIRECT;
+     if (ok) {
+         *phys=vmas[i].phys+(address-vmas[i].start);
+         *end=vmas[i].end;
++        rbc_store(__atomic_load_n(&table_generation, __ATOMIC_ACQUIRE), &vmas[i]);
+     }
+     read_unlock();
+     return ok;
+@@ -1113,7 +1163,7 @@
+  * memory); 0 when nothing is mapped there. */
+ int runtime_memory_vma_info(uintptr_t address, int *prot, int *type, uintptr_t *end) {
+     read_lock();
+-    const size_t i=vma_index(address);
++    const size_t i=fps7_read_index(address);
+     const int ok = i<vma_count && vmas[i].start<=address && vmas[i].kind!=KIND_RESERVED;
+     if (ok) {
+         *prot=vmas[i].prot;
+@@ -1153,11 +1203,11 @@
+         home_rehydrate_va(address,size);
+     }
+ }
+-int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
++int orig_runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
+     read_lock_unhomed(address,size);
+     int ok=1;
+     for (uintptr_t at=address, end=address+size; at<end && ok;) {
+-        size_t i=vma_index(at);
++        size_t i=fps7_read_index(at);
+         if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
+         uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+         store_once(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
+@@ -1171,12 +1221,62 @@
+  * GPU thread for a readback while it waits for these very copies (a hang at start). Gaps read
+  * as zeros. */
+ void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
++    if (__builtin_expect(backing_base != NULL && !exclusive_depth && !(runtime_disabled_optimizations & 1) &&
++                         !atomic_load_explicit(&home_pages, memory_order_relaxed) &&
++                         size > 0 && address <= UINTPTR_MAX - size, 1)) {
++        uint64_t gen1 = __atomic_load_n(&table_generation, __ATOMIC_ACQUIRE);
++        if (__builtin_expect(!(gen1 & 1), 1)) {
++            const uintptr_t end_req = address + size;
++            for (unsigned k = 0; k < 8u; ++k) {
++                unsigned idx = (rbc_mru + k) & 7u;
++                const RbcEntry *e = &rbc_cache[idx];
++                if (e->generation == gen1 && e->end && e->start <= address && end_req <= e->end) {
++                    if (e->kind != KIND_RESERVED) {
++                        const uint8_t *sp = backing_base + e->phys + (address - e->start);
++                        if (size <= 128u) {
++                            uint8_t *dp = (uint8_t *)data;
++                            uint64_t off = 0;
++                            for (; off + 16u <= size; off += 16u) {
++                                uint64_t a, b;
++                                __builtin_memcpy(&a, sp + off, 8);
++                                __builtin_memcpy(&b, sp + off + 8u, 8);
++                                __builtin_memcpy(dp + off, &a, 8);
++                                __builtin_memcpy(dp + off + 8u, &b, 8);
++                            }
++                            if (off + 8u <= size) {
++                                uint64_t a;
++                                __builtin_memcpy(&a, sp + off, 8);
++                                __builtin_memcpy(dp + off, &a, 8);
++                                off += 8u;
++                            }
++                            for (; off < size; ++off) dp[off] = sp[off];
++                        } else {
++                            memcpy(data, sp, size);
++                        }
++                    } else {
++                        memset(data, 0, size);
++                    }
++                    rbc_mru = idx;
++                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++                    if (__builtin_expect(__atomic_load_n(&table_generation, __ATOMIC_ACQUIRE) == gen1 &&
++                                         !atomic_load_explicit(&home_pages, memory_order_relaxed), 1)) {
++                        return;
++                    }
++                    break;
++                }
++            }
++        }
++    }
+     unsigned char *out=data;
+     read_lock_unhomed(address,size);
++    uint64_t cur_gen = __atomic_load_n(&table_generation, __ATOMIC_ACQUIRE);
+     for (uintptr_t at=address, end=address+size; at<end;) {
+-        const size_t i=vma_index(at);
++        const size_t i=fps7_read_index(at);
+         uint64_t n;
+         if (i<vma_count && vmas[i].start<=at && vmas[i].kind!=KIND_RESERVED) {
++            if (at == address && end <= vmas[i].end) {
++                rbc_store(cur_gen, &vmas[i]);
++            }
+             n=(vmas[i].end<end ? vmas[i].end : end)-at;
+             memcpy(out+(at-address),backing_base+vmas[i].phys+(at-vmas[i].start),n);
+         } else {
+@@ -1193,31 +1293,82 @@
+ typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRegion;
+ static __thread CachedRegion region_cache[8];
+ static __thread unsigned region_cache_next;
+-static const CachedRegion *cached_region(uintptr_t address) {
++static __thread unsigned region_mru;
++static inline const CachedRegion *cached_region_gen(uintptr_t address, uint64_t generation) {
++    for (unsigned k=0;k<8;++k) {
++        unsigned idx=(region_mru+k)&7u;
++        const CachedRegion *c=&region_cache[idx];
++        if (c->generation==generation && c->end && c->start<=address && address<c->end) {
++            region_mru=idx;
++            return c;
++        }
++    }
++    return NULL;
++}
++static inline const CachedRegion *cached_region(uintptr_t address) {
+     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+-    if (generation & 1) return NULL;
+-    for (unsigned i=0;i<8;++i) {
+-        const CachedRegion *c=&region_cache[i];
+-        if (c->generation==generation && c->end && c->start<=address && address<c->end) return c;
+-    }
+-    return NULL;
++    if (__builtin_expect(generation & 1, 0)) return NULL;
++    return cached_region_gen(address, generation);
+ }
+ /* Called under the read lock after a lookup of address. */
+-static void cache_region(size_t i) {
++static inline void cache_region(size_t i) {
+     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+     if (i==vma_count || (generation & 1)) return;
+-    region_cache[region_cache_next++ % 8]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
++    unsigned idx=region_cache_next++ & 7u;
++    region_cache[idx]=(CachedRegion){generation,vmas[i].start,vmas[i].end,vmas[i].kind};
++    region_mru=idx;
+ }
+ /* The mapping table's generation (odd while it changes): callers cache regions against it. */
+ const uint64_t *runtime_memory_generation(void) { return &table_generation; }
++/* Direct MRU replacement for Core::CachedMapped (used in BindBuffers & CopySparseSerial). */
++int fps15_cached_mapped(uintptr_t address, uint64_t size) {
++    if (__builtin_expect(!exclusive_depth && !(runtime_disabled_optimizations & 1), 1)) {
++        uint64_t gen1=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
++        if (__builtin_expect(!(gen1 & 1), 1)) {
++            const CachedRegion *c=cached_region_gen(address, gen1);
++            if (__builtin_expect(c != NULL, 1)) {
++                int mapped=(c->kind != KIND_RESERVED);
++                uintptr_t vend=c->end;
++                __atomic_thread_fence(__ATOMIC_ACQUIRE);
++                if (__builtin_expect(__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE) == gen1, 1)) {
++                    uintptr_t end_req=address+size;
++                    return mapped && end_req>=address && end_req<=vend;
++                }
++            }
++        }
++    }
++    read_lock();
++    size_t i=fps7_read_index(address);
++    int ok=0;
++    if (i<vma_count && vmas[i].start<=address) {
++        cache_region(i);
++        uintptr_t end_req=address+size;
++        ok=(vmas[i].kind!=KIND_RESERVED) && end_req>=address && end_req<=vmas[i].end;
++    }
++    read_unlock();
++    return ok;
++}
+ /* Mapped length from address, up to size, across adjacent mappings. */
+ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
+-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
++    if (__builtin_expect(!exclusive_depth && !(runtime_disabled_optimizations & 1), 1)) {
++        uint64_t gen1=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
++        if (__builtin_expect(!(gen1 & 1), 1)) {
++            const CachedRegion *c=cached_region_gen(address, gen1);
++            if (c) {
++                int not_res=(c->kind != KIND_RESERVED);
++                uintptr_t vend=c->end;
++                __atomic_thread_fence(__ATOMIC_ACQUIRE);
++                if (__builtin_expect(__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE) == gen1, 1)) {
++                    if (not_res && size<=vend-address) return size;
++                }
++            }
++        }
++    }
+     read_lock();
+-    { size_t i=vma_index(address); if (i<vma_count && vmas[i].start<=address) cache_region(i); }
++    size_t first=fps7_read_index(address);
++    if (first<vma_count && vmas[first].start<=address) cache_region(first);
+     uint64_t length=0;
+-    for (size_t i=vma_index(address); i<vma_count && length<size; ++i) {
++    for (size_t i=first; i<vma_count && length<size; ++i) {
+         if (vmas[i].start>address+length || vmas[i].kind==KIND_RESERVED) break;
+         length=vmas[i].end-address;
+     }
+@@ -1226,10 +1377,22 @@
+ }
+ /* Region around address: [start,end) mapped or a gap; 0 past the last mapping. */
+ int runtime_memory_region(uintptr_t address, uintptr_t *start, uintptr_t *end, int *mapped) {
+-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
+-    if (c) { *start=c->start; *end=c->end; *mapped=c->kind!=KIND_RESERVED; return 1; }
++    if (__builtin_expect(!exclusive_depth && !(runtime_disabled_optimizations & 1), 1)) {
++        uint64_t gen1=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
++        if (__builtin_expect(!(gen1 & 1), 1)) {
++            const CachedRegion *c=cached_region_gen(address, gen1);
++            if (c) {
++                uintptr_t cs=c->start, ce=c->end;
++                int cm=(c->kind != KIND_RESERVED);
++                __atomic_thread_fence(__ATOMIC_ACQUIRE);
++                if (__builtin_expect(__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE) == gen1, 1)) {
++                    *start=cs; *end=ce; *mapped=cm; return 1;
++                }
++            }
++        }
++    }
+     read_lock();
+-    size_t i=vma_index(address);
++    size_t i=fps7_read_index(address);
+     int found=i<vma_count;
+     if (found && vmas[i].start<=address) {
+         cache_region(i);
+@@ -1630,6 +1793,18 @@
+ static __thread int freezing; /* this thread holds a freeze: its own faults cannot wait */
+ static __thread uintptr_t retry_page;
+ static __thread uint32_t retry_gen;
++
++void sop_reset_memory_tls(void) {
++    /* Never clear lock ownership. It must already have been released. */
++    if (exclusive_depth || freezing) {
++        fputs("STOP: collision worker retained memory lock\n",stderr);
++        abort();
++    }
++    runtime_fault_recover=NULL;
++    memset(region_cache,0,sizeof(region_cache));
++    region_cache_next=0;
++    retry_page=retry_gen=0;
++}
+ 
+ static void futex_wait(uint32_t value) {
+ #ifdef SYS_futex
+--- a/src/runtime_kernel.c
++++ b/src/runtime_kernel.c
+@@ -285,6 +285,11 @@
+ static struct { int used; KeyDestructor destructor; } keys[KEYS];
+ static pthread_mutex_t key_lock=PTHREAD_MUTEX_INITIALIZER;
+ static _Thread_local void *key_values[KEYS];
++
++void sop_reset_kernel_tls(void) {
++    memset(key_values,0,sizeof(key_values));
++    memset(&signal_mask,0,sizeof(signal_mask));
++}
+ static ABI int32_t key_create(uint32_t *key,KeyDestructor destructor) {
+     if (!key) return ERR(22);
+     pthread_mutex_lock(&key_lock);
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -45,15 +45,34 @@
+     char name[32];
+     unsigned char *guest_stack; /* separate from the host stack when the guest CPU is not the host's */
+     size_t guest_stack_size;
+-    int detached, finished, joined, host_owned;
++    int detached;
++    uint8_t finished, joined, host_owned, pooled;
+     int host_entry; /* entry is host code (the online module's threads), not a guest function */
+-    jmp_buf exit_jump;
++    jmp_buf *exit_jump;
+     struct GuestThread *next;
+ } GuestThread;
+ 
+ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+ static ThreadAttr *attributes;
+-static GuestThread *threads;
++// Keep the handle itself and its lifetime unchanged. Lookups must also work
++// for foreign or stale handles without touching memory at the supplied address.
++enum { ThreadBuckets = 8192 };
++static GuestThread *thread_buckets[ThreadBuckets];
++static unsigned thread_bucket(const void *handle) {
++    uintptr_t v = (uintptr_t)handle >> 6;
++    return (unsigned)((v ^ (v >> 13) ^ (v >> 26)) & (ThreadBuckets - 1));
++}
++static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
++static int trace_collision;
++static void read_thread_trace(void) {
++    const char *env = getenv("SOP_TRACE_COLLISION");
++    trace_collision = env && env[0]=='1';
++}
++static int report_thread(const GuestThread *t) {
++    if (strncmp(t->name,"KTGLCollision",13)!=0) return 1;
++    pthread_once(&trace_once,read_thread_trace);
++    return trace_collision;
++}
+ static _Thread_local GuestThread *current;
+ static _Thread_local int32_t guest_errno;
+ static const unsigned char *tls_template;
+@@ -113,7 +132,11 @@
+     return t;
+ }
+ static void publish(GuestThread *t) {
+-    pthread_mutex_lock(&lock); t->next=threads; threads=t; pthread_mutex_unlock(&lock);
++    unsigned i=thread_bucket(t);
++    pthread_mutex_lock(&lock);
++    t->next=thread_buckets[i];
++    thread_buckets[i]=t;
++    pthread_mutex_unlock(&lock);
+ }
+ /* Host threads that call into guest code without being created by the guest
+  * (the main thread, test threads) get a record on first use. */
+@@ -140,7 +163,7 @@
+ static GuestThread *find_thread(void *handle) {
+     GuestThread *found=NULL;
+     pthread_mutex_lock(&lock);
+-    for (GuestThread *t=threads;t;t=t->next) if (t==handle) { found=t; break; }
++    for (GuestThread *t=thread_buckets[thread_bucket(handle)];t;t=t->next) if (t==handle) { found=t; break; }
+     pthread_mutex_unlock(&lock);
+     return found;
+ }
+@@ -303,7 +326,9 @@
+     set_host_name(t->name);
+     if (t->guest_stack) guest_cpu_thread_stack(t->guest_stack+t->guest_stack_size,t->guest_stack_size);
+     const uint64_t argument=(uint64_t)(uintptr_t)t->argument;
+-    if (!setjmp(t->exit_jump)) {
++    jmp_buf target;
++    t->exit_jump=&target;
++    if (!setjmp(target)) {
+         /* bbport online: a host entry (gpu/bbnet20's NP and signaling threads) is called as host code on this thread,
+          * which has a guest TCB and guest stack for the game's callbacks it makes (GuestCall); handing it to the
+          * guest CPU would run the host function's arm64 code as x86-64. */
+@@ -314,15 +339,116 @@
+     if (callback) guest_cpu_call(callback,0,NULL);
+     runtime_thread_keys_cleanup();
+     guest_cpu_thread_end();
++    t->exit_jump=NULL;
+ #ifndef GUEST_CPU_NATIVE
+     release_guest_stack(t);
+ #endif
+     free(t->tls_block);
+     t->tls_block=NULL; t->tcb=NULL;
+-    printf("Runtime: guest thread '%s' exited (ret=%p)\n",t->name,t->result); fflush(stdout);
+-    pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
++    if (report_thread(t)) {
++        printf("Runtime: guest thread '%s' exited (ret=%p)\n",t->name,t->result); fflush(stdout);
++    }
++    if (!t->pooled) {
++        pthread_mutex_lock(&lock); t->finished=1; ++exited; pthread_mutex_unlock(&lock);
++    }
+     return t->result;
+ }
++extern void sop_reset_kernel_tls(void);
++extern void sop_reset_module_tls(void);
++extern void sop_reset_memory_tls(void);
++/* SOP experiment. One mailbox per OS worker, with no pending-job queue.
++ * A parent can create and join children even when all workers are occupied.
++ * The guest handles, TLS, guest stacks and entry/exit callbacks are per job.
++ * Access to the slots and completion predicates is serialized by lock. */
++#include <fenv.h>
++enum { SOP_LIMIT=8 };
++typedef struct {
++    pthread_cond_t ready;
++    GuestThread *job;
++    int started, reserved;
++} SopSlot;
++static SopSlot sop_slots[SOP_LIMIT];
++static pthread_cond_t sop_finished=PTHREAD_COND_INITIALIZER;
++static size_t sop_new, sop_reused, sop_busy;
++static int sop_limit;
++static pthread_once_t sop_once=PTHREAD_ONCE_INIT;
++static void sop_config(void) {
++    const char *v=getenv("SOP_COLLISION_POOL");
++    sop_limit=(!v || !*v) ? SOP_LIMIT :
++        (v[0]>='0' && v[0]<='8' && !v[1] ? v[0]-'0' : 0);
++    fprintf(stderr,"SOP: collision worker limit %d\n",sop_limit);
++}
++static int sop_match(const GuestThread *t) {
++    if (t->host_entry || t->attr.stack_addr || t->attr.stack!=DEFAULT_STACK ||
++        t->attr.detached || t->attr.prio!=DEFAULT_PRIO) return 0;
++    return !strcmp(t->name,"KTGLCollisionBpBuildSPT") ||
++           !strcmp(t->name,"KTGLCollisionBpBuildMainBAT") ||
++           !strcmp(t->name,"KTGLCollisionBpBuildSubBAT") ||
++           !strcmp(t->name,"KTGLCollisionUltJob");
++}
++static void *sop_loop(void *arg) {
++    SopSlot *s=arg;
++    pthread_detach(pthread_self());
++    fenv_t initial;
++    int have_env=fegetenv(&initial)==0;
++    pthread_mutex_lock(&lock);
++    for (;;) {
++        while (!s->job) pthread_cond_wait(&s->ready,&lock);
++        GuestThread *t=s->job;
++        t->host=pthread_self();
++        pthread_mutex_unlock(&lock);
++        if (have_env) fesetenv(&initial);
++        errno=0;
++        guest_errno=0;
++        host_start(t);
++        /* No guest code can run after host_start has torn down the CPU state. */
++        current=NULL;
++        sop_reset_module_tls();
++        sop_reset_kernel_tls();
++        sop_reset_memory_tls();
++        pthread_mutex_lock(&lock);
++        s->job=NULL;
++        t->finished=1;
++        ++exited;
++        pthread_cond_broadcast(&sop_finished);
++    }
++    return NULL;
++}
++static SopSlot *sop_reserve(GuestThread *t,const pthread_attr_t *attr) {
++    if (!sop_match(t)) return 0;
++    pthread_once(&sop_once,sop_config);
++    if (!sop_limit) return 0;
++    pthread_mutex_lock(&lock);
++    for (int i=0;i<sop_limit;i++) {
++        SopSlot *s=&sop_slots[i];
++        if (s->job || s->reserved) continue;
++        if (!s->started) {
++            pthread_t worker;
++            if (pthread_cond_init(&s->ready,NULL)) break;
++            if (pthread_create(&worker,attr,sop_loop,s)!=0) {
++                pthread_cond_destroy(&s->ready);
++                break;
++            }
++            s->started=1;
++            ++sop_new;
++        } else ++sop_reused;
++        t->pooled=1;
++        s->reserved=1;
++        pthread_mutex_unlock(&lock);
++        return s;
++    }
++    ++sop_busy;
++    pthread_mutex_unlock(&lock);
++    return 0;
++}
++static void sop_dispatch(SopSlot *s,GuestThread *t) {
++    pthread_mutex_lock(&lock);
++    s->reserved=0;
++    s->job=t;
++    pthread_cond_signal(&s->ready);
++    pthread_mutex_unlock(&lock);
++}
++
+ static int32_t create(GuestThread **out,ThreadAttr **attr_slot,GuestEntry entry,void *argument,const char *name,int host_entry) {
+     if (!out || !entry) return ERR(22);
+     ThreadAttr *a=NULL;
+@@ -360,15 +486,26 @@
+     }
+ #endif
+     publish(t);
++    SopSlot *pooled=sop_reserve(t,&host);
+     /* Publish the handle before the thread can run and inspect itself. */
+     *out=t;
+-    int e=pthread_create(&t->host,&host,host_start,t);
++    int e=0;
++    if (pooled) sop_dispatch(pooled,t);
++    else e=pthread_create(&t->host,&host,host_start,t);
+     pthread_attr_destroy(&host);
+     if (e) { fprintf(stderr,"STOP: host pthread_create failed: %d\n",e); exit(21); }
+-    if (t->detached) pthread_detach(t->host);
+-    pthread_mutex_lock(&lock); ++created; pthread_mutex_unlock(&lock);
+-    printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
+-    fflush(stdout);
++    if (!pooled && t->attr.detached) pthread_detach(t->host);
++    pthread_mutex_lock(&lock);
++    ++created;
++    size_t created_now=created,workers_now=sop_new,reused_now=sop_reused,busy_now=sop_busy;
++    pthread_mutex_unlock(&lock);
++    if (!(created_now%4096))
++        fprintf(stderr,"SOP: total=%zu workers=%zu reused=%zu overflow=%zu\n",
++                created_now,workers_now,reused_now,busy_now);
++    if (report_thread(t)) {
++        printf("Runtime: guest thread '%s' created (stack=%llu, prio=%d)\n",t->name,(unsigned long long)stack,t->attr.prio);
++        fflush(stdout);
++    }
+     return 0;
+ }
+ static ABI int32_t thread_create(GuestThread **out,ThreadAttr **attr,GuestEntry entry,void *argument,const char *name) {
+@@ -383,8 +520,17 @@
+ static ABI int32_t thread_join(GuestThread *t,void **result) {
+     if (!find_thread(t) || t->host_owned) return ERR(3);
+     if (t==current) return ERR(11);
+-    if (t->detached || t->joined) return ERR(22);
++    pthread_mutex_lock(&lock);
++    if (t->detached || t->joined) { pthread_mutex_unlock(&lock); return ERR(22); }
+     t->joined=1;
++    if (t->pooled) {
++        while (!t->finished) pthread_cond_wait(&sop_finished,&lock);
++        ++joined_count;
++        pthread_mutex_unlock(&lock);
++        if (result) *result=t->result;
++        return 0;
++    }
++    pthread_mutex_unlock(&lock);
+     void *value=NULL;
+     int e=pthread_join(t->host,&value);
+     if (e) { fprintf(stderr,"STOP: host pthread_join failed: %d\n",e); exit(21); }
+@@ -394,9 +540,11 @@
+ }
+ static ABI int32_t thread_detach(GuestThread *t) {
+     if (!find_thread(t)) return ERR(3);
+-    if (t->detached) return ERR(22);
++    pthread_mutex_lock(&lock);
++    if (t->detached || t->joined) { pthread_mutex_unlock(&lock); return ERR(22); }
+     t->detached=1;
+-    if (!t->host_owned) pthread_detach(t->host);
++    pthread_mutex_unlock(&lock);
++    if (!t->host_owned && !t->pooled) pthread_detach(t->host);
+     return 0;
+ }
+ static ABI __attribute__((noreturn)) void thread_exit(void *value) {
+@@ -404,7 +552,7 @@
+     if (t->host_owned) { fputs("STOP: pthread_exit on host-owned/main thread\n",stderr); exit(21); }
+     t->result=value;
+     /* No host unwinder: guest frames have no registered FDEs. */
+-    longjmp(t->exit_jump,1);
++    longjmp(*t->exit_jump,1);
+ }
+ /* pthread_exit for the online module's threads (gpu/bbnet20): ends the calling thread, host or guest. */
+ __attribute__((noreturn)) void runtime_thread_exit(void *value) { thread_exit(value); }
+@@ -563,6 +711,7 @@
+ }
+ void runtime_thread_report(void) {
+     pthread_mutex_lock(&lock);
++    printf("SOP: workers=%zu reused=%zu overflow=%zu\n",sop_new,sop_reused,sop_busy);
+     printf("Runtime: guest threads created=%zu, exited=%zu, joined=%zu\n",created,exited,joined_count);
+     pthread_mutex_unlock(&lock);
+ }

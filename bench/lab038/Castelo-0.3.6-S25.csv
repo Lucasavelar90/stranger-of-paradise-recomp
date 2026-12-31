@@ -1,0 +1,11 @@
+﻿Apresentação;Cena;Início relativo ao marcador (s);Janela (s);FPS do app;Tempo medido no app (s);FPS na camada do jogo;Intervalos de tela;Tempo medido da camada (s);P95 da camada (ms);Acima de 60 ms (%);Temperatura média GPU (°C);Pico GPU (°C);Ocupação da GPU (%);Teto da GPU em MHz (amostras);Limite no app em janelas completas (-1 indica vídeo);Estado térmico em janelas completas
+Convencional;Cinemática;5,0;92,0;29,997;85,28;29,994;2758;91,952;49,93;0,83;51,77;54,6;67,9;525 (84);-1;0
+Convencional;Salão do trono;107,0;45,0;18,162;40,14;18,188;818;44,974;74,907;19,44;54,38;56,1;83,2;525 (42);25;0
+Convencional;Trono a 525 MHz;118,0;33,0;18,266;30,11;18,254;601;32,924;74,906;18,47;54,57;56,1;83,4;525 (30);25;0
+Convencional;Caminhada e câmera;154,34;33,48;18,416;30,9;18,417;450;24,433;74,897;18,22;56,3;57,3;83,0;525 (31);25;0
+Direta;Cinemática;5,0;92,0;30,009;90,27;29,999;2759;91,97;41,617;0,91;53,69;56,1;41,3;525 (16) / 1200 (70);-1;0
+Direta;Salão do trono;107,0;45,0;18,795;40,12;19,412;873;44,973;83,215;20,05;59,96;67,2;83,5;1200 (4) / 525 (37);20;1
+Direta;Trono a 525 MHz;118,0;33,0;18,585;25,07;18,605;613;32,948;83,219;23,33;58,45;62,3;84,5;525 (30);20;1
+Direta;Caminhada e câmera;154,07;33,41;17,733;25,88;17,889;449;25,099;83,2;26,5;58,97;59,9;84,6;525 (31);20;1
+Convencional automática após falha da direta;Cinemática no modo térmico;-33,0;31,0;29,994;25,07;30,0;929;30,967;41,615;1,29;54,82;56,1;63,5;1200 (2) / 734 (27);-1;1
+Convencional automática após falha da direta;Trono após pular cena;6,0;45,0;19,461;40,13;19,401;872;44,947;66,586;8,03;58,42;59,6;76,5;734 (12) / 660 (9) / 607 (10) / 525 (10);20;1

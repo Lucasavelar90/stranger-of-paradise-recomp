@@ -1,6 +1,15 @@
 # Roadmap
 
-## Next steps at 720p
+## Next steps after 0.3.8
+
+1. Compare the packaged Original, Balanced and Performance profiles during the same moving castle route. Record Android presentation times, thermal limits and P95 after warmup. Distinguish the effect of Turnip sysmem from shading rate.
+2. Check stairs, hair, transparent effects, shadows, Tiamat attacks and the goblin finisher against Original. Test with a cold shader cache and after resume. Keep fallback paths for unsupported devices.
+3. Check short effects, footsteps and voice routing against a locally available reference. Verify cutscene timing at each frame cap. Review mixed-language location art.
+4. Exercise save recovery with synthetic fixtures and test gamepad hotplug on more devices. Avoid sharing save archives.
+
+## Earlier FPS6 investigation
+
+
 
 1. **Check stability first.** Repeat the second tutorial, Soul Burst and movement after combat. Test longer sessions on the packaged FPS6 build. Record startup failures and Vulkan device losses even when no timing sample is possible.
 2. **Isolate the parallel preparation failure.** Keep the serial path as a control. Vary preparation workers, the draw pipeline and the recording thread independently. Log driver, thermal state and the failing submission or fence wait.

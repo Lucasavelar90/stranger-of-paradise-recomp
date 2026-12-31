@@ -16,11 +16,15 @@ adb install -r $apk
 adb shell am start -W -n com.sop.recomp.lab/com.sop.recomp.MainActivity
 ~~~
 
-For installation, put Android Platform Tools on PATH and use a connected test device with USB debugging authorized. The lab targets ARM64, Android 9 (API 28) or later and OpenGL ES 3.0. It requests no Android permissions. The release was installed and launched on a Galaxy S25 Ultra. Physical gamepad mappings still need hands-on validation.
+For installation, put Android Platform Tools on PATH and use a connected test device with USB debugging authorized. The lab targets ARM64, Android 9 (API 28) or later and OpenGL ES 3.0. It requests no Android permissions. The previous public lab ran on a Galaxy S25 Ultra. The 0.3.8 Controller Lab package passed offline signing and contents checks. Physical gamepad hotplug and mappings still need hands-on validation.
 
 Move both sticks, press and release buttons together, switch between touch and gamepad, then background and resume the app. Report stuck inputs, incorrect labels, dead zones or clipped controls. The output selector stores a preference for the next launch. Lab mode has no game scene to resize.
 
 The script compiles Java and native C, packages resources, aligns, signs and verifies the APK. The first build creates a development key and password under ignored `build/`. Keep both private. For a custom PKCS12 key with alias `soplab` set `SOP_KEYSTORE` and `SOP_STORE_PASS` in the process environment. Local builds use different signing keys from the release, so Android may reject an in-place update. Use a separate test profile or device. Compare release downloads with the attached SHA256SUMS.txt, not with your own build.
+
+## 0.3.8 launcher and graphics components
+
+See the [component guide](experiments/launcher038/) for save and frame policy tests, JNI compilation, optional Vulkan variants and the additional runtime patch.
 
 ## Runtime research with local inputs
 

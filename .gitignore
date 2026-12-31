@@ -74,3 +74,8 @@ seed/
 private/
 saves/
 /experiments/pool/
+
+# Private shader variants
+special42.h
+/experiments/launcher038/runtime/local_*.h
+*.asm

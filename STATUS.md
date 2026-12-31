@@ -1,5 +1,11 @@
 # Technical status
 
+[0.3.8 castle report](bench/lab038/) · [Integration and limitations](experiments/launcher038/)
+
+The current evidence covers one S25 Ultra. The public APK only tests controls. The latest gameplay captures are linked in the [README](README.md).
+
+## FPS6 archive
+
 Updated 28 December 2026. Measurements use one Galaxy S25 Ultra, Adreno 830, Turnip 26.2.3 and locally prepared CUSA29578 v1.00 data. The public Controller Lab APK only tests input.
 
 ## December 28 · FPS6
